@@ -1,6 +1,7 @@
 @file:OptIn(ExperimentalFoundationApi::class)
 package moe.gbxin.saltreader.ui.library
 
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -97,6 +98,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -116,6 +118,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -123,6 +126,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.io.File
@@ -830,7 +834,12 @@ internal fun LayoutSheet(
         if (!metaSizeSlider.isDragging && metaSizeSlider.value != metaSizeDraft) metaSizeSlider.value = metaSizeDraft
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        DisableBottomSheetNavBarScrim()
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1004,6 +1013,18 @@ internal fun LayoutSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** 关闭 ModalBottomSheet 弹窗自带的导航栏对比度遮罩，让小白条区域与面板底色融为一体。 */
+@Composable
+private fun DisableBottomSheetNavBarScrim() {
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
         }
     }
 }
@@ -1184,7 +1205,12 @@ internal fun BookActionsSheet(
     val density = LocalDensity.current
     val coverTargetWidthPx = remember(density) { with(density) { (72.dp * 2).roundToPx() } }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+    ) {
+        DisableBottomSheetNavBarScrim()
         Column(
             Modifier
                 .fillMaxWidth()
