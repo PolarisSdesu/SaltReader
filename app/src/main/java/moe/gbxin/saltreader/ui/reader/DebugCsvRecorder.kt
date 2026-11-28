@@ -15,24 +15,29 @@ import java.util.Locale
  * 只在用户按下「开始录制」时创建文件；停止或离开阅读器时 flush + close。
  */
 internal class DebugCsvRecorder(private val context: Context) {
+    private val lock = Any()
     private var writer: BufferedWriter? = null
     private var startedAt = 0L
 
+    @Volatile
     var file: File? = null
         private set
+
+    @Volatile
     var rows: Int = 0
         private set
 
-    val isRecording: Boolean get() = writer != null
+    val isRecording: Boolean
+        get() = synchronized(lock) { writer != null }
 
-    fun start(bookLabel: String): File? {
-        stop()
+    fun start(bookLabel: String): File? = synchronized(lock) {
+        stopLocked()
         val dir = context.getExternalFilesDir("debug") ?: File(context.filesDir, "debug")
         if (!dir.exists() && !dir.mkdirs()) return null
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val safe = bookLabel.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").take(40).ifBlank { "book" }
         val target = File(dir, "reader-$safe-$stamp.csv")
-        return runCatching {
+        runCatching {
             val out = target.bufferedWriter()
             out.appendLine(
                 "elapsed_ms,renderer,page,pages,percent,fps,frame_ms,max_frame_ms," +
@@ -54,47 +59,53 @@ internal class DebugCsvRecorder(private val context: Context) {
         ratio: Float,
         stats: ReaderDebugStats,
     ) {
-        val out = writer ?: return
-        val elapsed = SystemClock.elapsedRealtime() - startedAt
-        val line = buildString {
-            append(elapsed)
-            append(',')
-            append(renderer.replace(',', ' '))
-            append(',')
-            append(page)
-            append(',')
-            append(pages)
-            append(',')
-            append((ratio.coerceIn(0f, 1f) * 100f).toInt())
-            append(',')
-            append(num(stats.fps))
-            append(',')
-            append(num(stats.frameMs))
-            append(',')
-            append(num(stats.worstFrameMs))
-            append(',')
-            append(num(stats.javaUsedMb))
-            append(',')
-            append(num(stats.javaMaxMb))
-            append(',')
-            append(num(stats.nativeMb))
-            append(',')
-            append(num(stats.pssMb))
-            append(',')
-            append(stats.gcCount)
-            append(',')
-            append(stats.gcTimeMs)
-            append(',')
-            append(stats.threads)
-        }
-        runCatching {
-            out.appendLine(line)
-            out.flush()
-            rows++
+        synchronized(lock) {
+            val out = writer ?: return
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            val line = buildString {
+                append(elapsed)
+                append(',')
+                append(renderer.replace(',', ' '))
+                append(',')
+                append(page)
+                append(',')
+                append(pages)
+                append(',')
+                append((ratio.coerceIn(0f, 1f) * 100f).toInt())
+                append(',')
+                append(num(stats.fps))
+                append(',')
+                append(num(stats.frameMs))
+                append(',')
+                append(num(stats.worstFrameMs))
+                append(',')
+                append(num(stats.javaUsedMb))
+                append(',')
+                append(num(stats.javaMaxMb))
+                append(',')
+                append(num(stats.nativeMb))
+                append(',')
+                append(num(stats.pssMb))
+                append(',')
+                append(stats.gcCount)
+                append(',')
+                append(stats.gcTimeMs)
+                append(',')
+                append(stats.threads)
+            }
+            runCatching {
+                out.appendLine(line)
+                out.flush()
+                rows++
+            }
         }
     }
 
-    fun stop() {
+    fun stop() = synchronized(lock) {
+        stopLocked()
+    }
+
+    private fun stopLocked() {
         runCatching {
             writer?.flush()
             writer?.close()

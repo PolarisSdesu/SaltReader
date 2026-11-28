@@ -1,11 +1,15 @@
 package moe.gbxin.saltreader.data
 
 import android.content.Context
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -36,10 +40,11 @@ internal class LibraryRootsStore(context: Context) {
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     fun save(roots: List<LibraryRoot>) {
         synchronized(lock) {
             writeFileAtomically(file) { out ->
-                out.write(json.encodeToString(roots).toByteArray(Charsets.UTF_8))
+                json.encodeToStream(roots, out)
             }
             cached = roots
         }
@@ -59,9 +64,10 @@ internal class LibraryRootsStore(context: Context) {
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun readFromDisk(): List<LibraryRoot> = runCatching {
         if (!file.exists()) emptyList()
-        else json.decodeFromString<List<LibraryRoot>>(file.readText(Charsets.UTF_8))
+        else BufferedInputStream(FileInputStream(file)).use { json.decodeFromStream<List<LibraryRoot>>(it) }
     }.getOrElse { emptyList() }
 }
 

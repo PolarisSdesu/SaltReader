@@ -1,6 +1,7 @@
 package moe.gbxin.saltreader.data
 
 import android.content.ContentResolver
+import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import java.io.BufferedInputStream
@@ -98,20 +99,25 @@ internal object PageIndexing {
         }
     }
 
-    /** 用 ContentResolver 打开 SAF PDF 并统计页数；失败返回 0。 */
-    fun pdfPageCount(resolver: ContentResolver, uri: Uri): Int {
-        val descriptor = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return 0
+    /** 用 ContentResolver 打开 SAF PDF 一次同时获取页数与首页封面，避免索引时重复打开 PdfRenderer。 */
+    fun pdfIndex(resolver: ContentResolver, uri: Uri, coverWidth: Int): Pair<Int, Bitmap?> {
+        val descriptor = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return 0 to null
         var renderer: PdfRenderer? = null
         return try {
             renderer = PdfRenderer(descriptor)
-            renderer.pageCount
+            val count = renderer.pageCount
+            val cover = if (count > 0 && coverWidth > 0) renderPdfPage(renderer, 0, coverWidth) else null
+            count to cover
         } catch (e: Exception) {
-            0
+            0 to null
         } finally {
             runCatching { renderer?.close() }
             runCatching { descriptor.close() }
         }
     }
+
+    /** 用 ContentResolver 打开 SAF PDF 并统计页数；失败返回 0。 */
+    fun pdfPageCount(resolver: ContentResolver, uri: Uri): Int = pdfIndex(resolver, uri, 0).first
 
     private fun readEntryBounded(input: InputStream, maxBytes: Long): ByteArray? {
         val output = java.io.ByteArrayOutputStream(64 * 1024)

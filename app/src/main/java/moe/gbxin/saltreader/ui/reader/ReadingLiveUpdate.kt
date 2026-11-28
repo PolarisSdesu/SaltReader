@@ -14,7 +14,9 @@ import androidx.core.app.NotificationManagerCompat
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.gbxin.saltreader.R
 
@@ -30,6 +32,8 @@ object ReadingLiveUpdate {
     private const val CHANNEL_ID = "reading_progress_live"
     private const val NOTIFICATION_ID = 0x5A17
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var postJob: Job? = null
 
     data class Snapshot(
         val bookId: String,
@@ -45,7 +49,8 @@ object ReadingLiveUpdate {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
 
-        scope.launch {
+        postJob?.cancel()
+        postJob = scope.launch {
             val cover = coverBitmap(context, snapshot.bookId)
             ensureChannel(context, manager)
             val contentIntent = readerIntent(context, snapshot.bookId)
@@ -86,11 +91,14 @@ object ReadingLiveUpdate {
                 builder.setRequestPromotedOngoing(true)
             }
             if (cover != null) builder.setLargeIcon(cover)
+            if (!isActive) return@launch
             runCatching { manager.notify(NOTIFICATION_ID, builder.build()) }
         }
     }
 
     fun cancel(context: Context) {
+        postJob?.cancel()
+        postJob = null
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(NOTIFICATION_ID)
     }

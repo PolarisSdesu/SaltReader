@@ -111,6 +111,7 @@ internal fun buildNativePageSet(
     )
     var perChapterImageBase = 0
     val htmlChapters = ArrayList<String>(chapters.size)
+    val chapterOrigIndices = ArrayList<Int>(chapters.size)
     for ((chapterPosition, chapter) in chapters.withIndex()) {
         val imagesBeforeChapter = imageRefs.size
         perChapterImageBase = imagesBeforeChapter
@@ -148,6 +149,7 @@ internal fun buildNativePageSet(
         val title = chapter.title?.trim().orEmpty()
         val addHeading = !chapter.imageOnly && title.isNotEmpty() && chapter.showHeading &&
             !body.contains(title, ignoreCase = true)
+        chapterOrigIndices += chapterPosition
         htmlChapters += if (addHeading) {
             // 与 WebView 自动章节标题一致：使用 #book h2.chapter-heading 的紧凑间距。
             "<h2 class=\"chapter-heading\">${title.escapeHtml()}</h2>$body"
@@ -186,10 +188,35 @@ android.util.Log.i(
             imagePlaceholder,
             measuredMonoEm,
         )
-        val pages = if (raw.isNullOrEmpty()) {
+        var chapterStartPages: List<Int> = emptyList()
+        val pagePayload = if (!raw.isNullOrEmpty() && raw[0] == '\u001E') {
+            val sep = raw.indexOf('\u001F')
+            if (sep > 0) {
+                val header = raw.substring(1, sep)
+                val rawStarts = if (header.isEmpty()) emptyList() else header.split(',').mapNotNull { it.toIntOrNull() }
+                if (rawStarts.isNotEmpty() && chapters.isNotEmpty()) {
+                    val mapped = IntArray(chapters.size) { -1 }
+                    for (idx in rawStarts.indices) {
+                        val origIdx = chapterOrigIndices.getOrNull(idx) ?: break
+                        mapped[origIdx] = rawStarts[idx]
+                    }
+                    var last = 0
+                    for (i in mapped.indices) {
+                        if (mapped[i] >= 0) last = mapped[i] else mapped[i] = last
+                    }
+                    chapterStartPages = mapped.toList()
+                }
+                raw.substring(sep + 1)
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+        val pages = if (pagePayload.isNullOrEmpty()) {
             emptyList()
         } else {
-            raw.split('\u0000').map { page -> page.split('\n').map(::decodeNativeLine) }
+            pagePayload.split('\u0000').map { page -> page.split('\n').map(::decodeNativeLine) }
         }
         android.util.Log.i(
             "SaltReaderNative",
@@ -199,6 +226,7 @@ android.util.Log.i(
         NativePageSet(
             pages, imageRefs.toList(), imageAspects.toList(), imageWidths.toList(),
             contentLeftPx, contentWidthPx, topPadPx, bottomPadPx, contentHeightPx,
+            chapterStartPages,
         )
     }.getOrElse {
         android.util.Log.w("SaltReaderNative", "native paginate failed (token=$token)", it)

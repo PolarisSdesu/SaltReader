@@ -105,6 +105,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -713,6 +714,7 @@ private fun StorageSettingsPage(onBack: () -> Unit) {
     // Root list is loaded off the composition thread; the repository keeps it as a small cache.
     var roots by remember { mutableStateOf<List<LibraryRoot>>(emptyList()) }
     var appDataBytes by remember { mutableLongStateOf(0L) }
+    var clearableCacheBytes by remember { mutableLongStateOf(0L) }
     var scanning by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     var scanProgress by remember { mutableFloatStateOf(0f) }
@@ -724,10 +726,15 @@ private fun StorageSettingsPage(onBack: () -> Unit) {
         // roots() is a cheap cache read, but appDataBytes() walks the cache tree; both stay off
         // the main thread so opening the page never janks.
         val snapshot = withContext(Dispatchers.IO) {
-            app.library.roots() to app.library.appDataBytes()
+            Triple(
+                app.library.roots(),
+                app.library.appDataBytes(),
+                app.library.clearableCacheBytes(),
+            )
         }
         roots = snapshot.first
         appDataBytes = snapshot.second
+        clearableCacheBytes = snapshot.third
     }
 
     LaunchedEffect(Unit) { reloadStorage() }
@@ -980,7 +987,7 @@ private fun StorageSettingsPage(onBack: () -> Unit) {
                         supporting = if (clearing) {
                             stringResource(R.string.settings_storage_clearing)
                         } else {
-                            stringResource(R.string.settings_storage_cache_usage, formatBytes(appDataBytes))
+                            stringResource(R.string.settings_storage_cache_usage, formatBytes(clearableCacheBytes))
                         },
                         enabled = !clearing && !scanning,
                     ) { clearCaches() }
@@ -1082,12 +1089,14 @@ private fun LicensesSettingsPage(onBack: () -> Unit) {
         }
     }
     if (showApache) {
-        val apacheText = remember(resources) {
-            runCatching {
-                resources.openRawResource(R.raw.apache_license_2_0)
-                    .bufferedReader()
-                    .use { it.readText() }
-            }.getOrDefault("")
+        val apacheText by produceState("", resources) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    resources.openRawResource(R.raw.apache_license_2_0)
+                        .bufferedReader()
+                        .use { it.readText() }
+                }.getOrDefault("")
+            }
         }
         AlertDialog(
             onDismissRequest = { showApache = false },
@@ -1581,7 +1590,9 @@ private fun SettingsSliderRow(
             state = sliderState,
             onValueChange = { dragged ->
                 dragging = true
-                draft = dragged.coerceIn(valueRange)
+                val clamped = dragged.coerceIn(valueRange)
+                draft = clamped
+                sliderState.value = clamped
             },
             onValueChangeFinished = {
                 dragging = false

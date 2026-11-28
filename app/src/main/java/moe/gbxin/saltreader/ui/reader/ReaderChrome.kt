@@ -5,7 +5,7 @@
 
 package moe.gbxin.saltreader.ui.reader
 
-import android.annotation.SuppressLint
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -91,6 +91,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -329,6 +333,18 @@ private fun ReaderProgressSection(
             lastHapticTick = safeProgress
         }
     }
+    val displayLabel = if (sliderState.isDragging) {
+        val dragRatio = sliderState.value.coerceIn(0f, 1f)
+        val pct = (dragRatio * 100f).roundToInt()
+        if (snapPages > 1) {
+            val page = (dragRatio * (snapPages - 1)).roundToInt() + 1
+            "$pct% · $page/$snapPages"
+        } else {
+            "$pct%"
+        }
+    } else {
+        labelText
+    }
     val sliderLabel = stringResource(R.string.reader_progress_slider)
     Column(
         Modifier.fillMaxWidth(),
@@ -364,11 +380,11 @@ private fun ReaderProgressSection(
                 .fillMaxWidth()
                 .semantics {
                     contentDescription = sliderLabel
-                    stateDescription = labelText
+                    stateDescription = displayLabel
                 },
         )
         Text(
-            labelText,
+            displayLabel,
             modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
             style = MaterialTheme.typography.labelLarge.copy(
                 fontSize = progressLabelSizeSp.sp,
@@ -871,17 +887,28 @@ internal fun buildReaderToc(
     return entries
 }
 
-/** Highlight target for [currentChapter]: the closest contents entry at or before it. */
-private fun List<ReaderTocEntry>.highlightedEntry(currentChapter: Int): ReaderTocEntry? =
-    lastOrNull { it.chapterIndex <= currentChapter } ?: firstOrNull()
+/** Highlight index for [currentChapter]: O(log N) binary search for the closest entry at or before it. */
+private fun List<ReaderTocEntry>.highlightedEntryIndex(currentChapter: Int): Int {
+    if (isEmpty()) return -1
+    var low = 0
+    var high = lastIndex
+    var result = 0
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (this[mid].chapterIndex <= currentChapter) {
+            result = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return result
+}
 
 /**
  * Chapter list sheet (WeChat Reading "目录"). Selecting an entry jumps to that chapter; the entry
  * covering the current reading position is highlighted.
  */
-// The slim scrollbar intentionally reads LazyListState while composing the chapter list; the
-// reads only recompose this panel, which is the point of a live scrollbar.
-@SuppressLint("FrequentlyChangingValue")
 @Composable
 internal fun ReaderTocPanel(
     chapters: List<EbookChapter>,
@@ -894,15 +921,15 @@ internal fun ReaderTocPanel(
     val entries = remember(chapters, fallback) {
         buildReaderToc(chapters) { index -> String.format(Locale.US, fallback, index + 1) }
     }
-    val highlighted = entries.highlightedEntry(currentChapter)
-    val highlightedIndex = entries.indexOf(highlighted).coerceAtLeast(0)
+    val highlightedIndex = remember(entries, currentChapter) {
+        entries.highlightedEntryIndex(currentChapter)
+    }
+    val highlighted = entries.getOrNull(highlightedIndex)
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (highlightedIndex - 2).coerceAtLeast(0),
     )
-    val density = LocalDensity.current
-    val rowHeightPx = with(density) { 42.dp.toPx() }
     val viewportHeight = 160.dp
-    val viewportPx = with(density) { viewportHeight.toPx() }
+    val scrollbarColor = contentColor.copy(alpha = 0.38f)
     // Part of the same flat surface as the toolbar: no sheet, no separate entrance animation.
     ReaderPanelSurface(containerColor) {
         Column {
@@ -925,7 +952,33 @@ internal fun ReaderTocPanel(
             Box(Modifier.fillMaxWidth().height(viewportHeight)) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithContent {
+                            drawContent()
+                            val rowHeightPx = 42.dp.toPx()
+                            val contentPx = entries.size.toFloat() * rowHeightPx
+                            val vpPx = size.height
+                            if (entries.size > 4 && contentPx > vpPx) {
+                                val thumbFraction = (vpPx / contentPx).coerceIn(0.12f, 1f)
+                                val thumbPx = vpPx * thumbFraction
+                                val maxScrollPx = (contentPx - vpPx).coerceAtLeast(1f)
+                                val scrolledPx = (
+                                    listState.firstVisibleItemIndex * rowHeightPx +
+                                        listState.firstVisibleItemScrollOffset
+                                    ).coerceIn(0f, maxScrollPx)
+                                val thumbOffsetPx = (scrolledPx / maxScrollPx) * (vpPx - thumbPx)
+                                val barWidth = 4.dp.toPx()
+                                val endPad = 4.dp.toPx()
+                                val corner = 2.dp.toPx()
+                                drawRoundRect(
+                                    color = scrollbarColor,
+                                    topLeft = Offset(size.width - endPad - barWidth, thumbOffsetPx),
+                                    size = Size(barWidth, thumbPx),
+                                    cornerRadius = CornerRadius(corner, corner),
+                                )
+                            }
+                        },
                 ) {
                     items(entries, key = { it.chapterIndex }) { entry ->
                         val isCurrent = entry == highlighted
@@ -957,27 +1010,6 @@ internal fun ReaderTocPanel(
                             }
                         }
                     }
-                }
-                // Slim always-visible scrollbar: makes it obvious that the chapter list scrolls.
-                val contentPx = entries.size.toFloat() * rowHeightPx
-                if (entries.size > 4 && contentPx > viewportPx) {
-                    val thumbFraction = (viewportPx / contentPx).coerceIn(0.12f, 1f)
-                    val thumbPx = viewportPx * thumbFraction
-                    val maxScrollPx = (contentPx - viewportPx).coerceAtLeast(1f)
-                    val scrolledPx = (
-                        listState.firstVisibleItemIndex * rowHeightPx +
-                            listState.firstVisibleItemScrollOffset
-                        ).coerceIn(0f, maxScrollPx)
-                    val thumbOffsetPx = (scrolledPx / maxScrollPx) * (viewportPx - thumbPx)
-                    Box(
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(end = 4.dp)
-                            .width(4.dp)
-                            .height(with(density) { thumbPx.toDp() })
-                            .offset(y = with(density) { thumbOffsetPx.toDp() })
-                            .background(contentColor.copy(alpha = 0.38f), RoundedCornerShape(2.dp)),
-                    )
                 }
             }
         }

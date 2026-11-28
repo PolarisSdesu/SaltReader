@@ -99,4 +99,53 @@ class I18nResourceConsistencyTest {
         }
         assertEquals(setOf("en", "zh-CN", "zh-TW", "ja"), locales)
     }
+
+    private fun stringValues(file: File): Map<String, String> {
+        val element = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        }.newDocumentBuilder().parse(file).documentElement
+        val result = LinkedHashMap<String, String>()
+        val nodes = element.childNodes
+        for (i in 0 until nodes.length) {
+            val child = nodes.item(i) as? Element ?: continue
+            if (child.tagName == "string") {
+                val name = child.getAttribute("name")
+                if (name.isNotEmpty()) result[name] = child.textContent
+            }
+        }
+        return result
+    }
+
+    private val formatSpecifierRegex = Regex("""%(?:(\d+)\$)?[-#+ 0,(]*\d*(?:\.\d+)?([a-zA-Z])""")
+
+    private fun formatSpecifiers(value: String): List<String> =
+        formatSpecifierRegex.findAll(value.replace("%%", ""))
+            .filter { it.groupValues[2] != "n" }
+            .map { match ->
+                val pos = match.groupValues[1]
+                val conv = match.groupValues[2]
+                if (pos.isNotEmpty()) "$pos$$conv" else conv
+            }
+            .sorted()
+            .toList()
+
+    @Test
+    fun `format specifiers match across all four locales`() {
+        val res = resDir()
+        for (name in moduleStringFiles()) {
+            val english = stringValues(File(res, "values/$name"))
+            for (locale in localeDirs.drop(1)) {
+                val localized = stringValues(File(res, "$locale/$name"))
+                for ((key, enValue) in english) {
+                    val locValue = localized[key] ?: continue
+                    assertEquals(
+                        formatSpecifiers(enValue),
+                        formatSpecifiers(locValue),
+                        "format specifier mismatch for $key in $locale/$name",
+                    )
+                }
+            }
+        }
+    }
 }

@@ -6,9 +6,7 @@ import android.content.Context
 import android.graphics.Typeface
 import android.os.Build
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import kotlin.math.roundToInt
 import moe.gbxin.saltreader.data.AppSettings
 import moe.gbxin.saltreader.data.ReaderFontFamily
@@ -17,40 +15,54 @@ import moe.gbxin.saltreader.data.ReaderFontSource
 import moe.gbxin.saltreader.data.ReaderFonts
 
 internal fun nativeTypeface(context: Context, settings: AppSettings): Typeface {
-    val customRef = settings.readerCustomFont
-    val customFile = if (settings.readerFontFamily == ReaderFontFamily.CUSTOM) {
-        customFontFile(context, customRef)
-    } else {
-        null
+    val activeRef = when (settings.readerFontFamily) {
+        ReaderFontFamily.CUSTOM -> settings.readerCustomFont ?: settings.readerFontHei
+        ReaderFontFamily.HEI -> settings.readerFontHei
+        ReaderFontFamily.SONG -> settings.readerFontSong
     }
-    if (customFile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val fallbackRefs = listOfNotNull(
+    val defaultFallback = when (settings.readerFontFamily) {
+        ReaderFontFamily.SONG -> Typeface.SERIF
+        ReaderFontFamily.HEI, ReaderFontFamily.CUSTOM -> Typeface.SANS_SERIF
+    }
+    val fallbackRefs = if (settings.readerFontFamily == ReaderFontFamily.CUSTOM) {
+        listOfNotNull(
             settings.readerFontFallback1,
             settings.readerFontFallback2,
             settings.readerFontFallback3,
         )
+    } else {
+        emptyList()
+    }
+    return resolveTypeface(context, activeRef, fallbackRefs, defaultFallback)
+}
+
+internal fun nativeMonoTypeface(context: Context, settings: AppSettings): Typeface =
+    resolveTypeface(context, settings.readerFontMono, emptyList(), Typeface.MONOSPACE)
+
+private fun resolveTypeface(
+    context: Context,
+    ref: ReaderFontRef?,
+    fallbackRefs: List<ReaderFontRef>,
+    defaultTypeface: Typeface,
+): Typeface {
+    if (ref == null) return defaultTypeface
+    if (ref.source == ReaderFontSource.SYSTEM) {
+        return runCatching { Typeface.create(ref.key, Typeface.NORMAL) }.getOrElse { defaultTypeface }
+    }
+    val file = customFontFile(context, ref) ?: return defaultTypeface
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val fallbackFiles = fallbackRefs.mapNotNull { customFontFile(context, it) }
         val systemFallback = fallbackRefs.firstOrNull { it.source == ReaderFontSource.SYSTEM }?.key
         return runCatching {
-            val builder = Typeface.CustomFallbackBuilder(fontFamilyOf(customFile))
+            val builder = Typeface.CustomFallbackBuilder(fontFamilyOf(file))
             fallbackFiles.forEach { builder.addCustomFallback(fontFamilyOf(it)) }
             if (fallbackFiles.isEmpty() && !systemFallback.isNullOrBlank()) {
                 builder.setSystemFallback(systemFallback)
             }
             builder.build()
-        }.getOrElse { Typeface.createFromFile(customFile) }
+        }.getOrElse { runCatching { Typeface.createFromFile(file) }.getOrElse { defaultTypeface } }
     }
-    return when (settings.readerFontFamily) {
-        ReaderFontFamily.SONG -> Typeface.SERIF
-        ReaderFontFamily.HEI -> Typeface.SANS_SERIF
-        ReaderFontFamily.CUSTOM -> {
-            if (customRef?.source == ReaderFontSource.SYSTEM) {
-                runCatching { Typeface.create(customRef.key, Typeface.NORMAL) }.getOrElse { Typeface.SANS_SERIF }
-            } else {
-                Typeface.SANS_SERIF
-            }
-        }
-    }
+    return runCatching { Typeface.createFromFile(file) }.getOrElse { defaultTypeface }
 }
 
 internal fun customFontFile(context: Context, ref: ReaderFontRef?): java.io.File? {

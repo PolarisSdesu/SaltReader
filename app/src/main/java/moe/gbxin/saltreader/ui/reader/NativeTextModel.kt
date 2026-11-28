@@ -45,6 +45,8 @@ internal data class NativePageSet(
     val topPadPx: Float = 0f,
     val bottomPadPx: Float = 0f,
     val contentHeightPx: Float = 1f,
+    /** 每章对应的精确起始页码（由 Rust 排版返回，与原始 chapters 等长）。 */
+    val chapterStartPages: List<Int> = emptyList(),
 )
 
 internal val nativeParserToken = AtomicInteger(0)
@@ -147,6 +149,13 @@ internal fun decodeInlineBitmap(
 }.getOrNull()
 
 internal fun decodeNativeLine(raw: String): NativeLine {
+    if (raw.length >= 9 && raw[0] == '\u0007') {
+        return NativeLine(
+            text = "",
+            imageId = raw.substring(1, 6).toIntOrNull() ?: -1,
+            gapEm = raw.substring(6, 9).toFloatOrNull()?.div(100f) ?: 0f,
+        )
+    }
     if (raw.length >= 8 && raw[0] == '\u0003') {
         return NativeLine(
             text = "",
@@ -165,6 +174,20 @@ internal fun decodeNativeLine(raw: String): NativeLine {
             tableRowStart = flags and 1 != 0,
             tableLastRow = flags and 2 != 0,
             tableRowEnd = flags and 4 != 0,
+        )
+    }
+    if (raw.length >= 16 && raw[0] == '\u0006') {
+        val flags = raw[7].digitToIntOrNull() ?: 0
+        return NativeLine(
+            text = raw.substring(16),
+            sizeRatio = raw.substring(1, 4).toFloatOrNull()?.div(100f) ?: 1f,
+            lineHeightRatio = raw.substring(4, 7).toFloatOrNull()?.div(100f) ?: 1.8f,
+            bold = flags and 1 != 0,
+            italic = flags and 2 != 0,
+            mono = flags and 4 != 0,
+            align = raw.substring(8, 10).toIntOrNull() ?: 0,
+            leftIndentEm = raw.substring(10, 13).toFloatOrNull()?.div(100f) ?: 0f,
+            gapEm = raw.substring(13, 16).toFloatOrNull()?.div(100f) ?: 0f,
         )
     }
     if (raw.length < 12 || raw[0] != '\u0001') return NativeLine(raw)

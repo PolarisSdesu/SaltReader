@@ -30,7 +30,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import moe.gbxin.saltreader.R
 import moe.gbxin.saltreader.data.ComicBook
@@ -51,46 +54,70 @@ private val COVER_CACHE_BYTES: Int = run {
     }.toInt()
 }
 
-/** Grid/list covers are small; decoding at ~2x the view size keeps them crisp without huge bitmaps. */
-private const val DEFAULT_TARGET_WIDTH_PX = 640
+/** Grid/list covers are small; bucketed to 240/480px so every view shares the same cached bitmap. */
+private const val DEFAULT_TARGET_WIDTH_PX = 480
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private val coverDecodeDispatcher = Dispatchers.IO.limitedParallelism(4)
 
 private val coverCache = object : LruCache<String, Bitmap>(COVER_CACHE_BYTES) {
     override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+}.also {
+    DerivedCoverRevision.onInvalidatePath = { path ->
+        it.remove("$path|240")
+        it.remove("$path|480")
+    }
 }
 
-/** 缓存 key 带文件 stat，封面重新生成后（长度/修改时间变化）不会命中旧图。 */
+/** 单飞去重表：同一张封面并发请求共享一次磁盘解码，避免快速滑动时重复解码。 */
+private val inFlightCovers = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+
+private fun coverWidthBucket(targetWidthPx: Int): Int = if (targetWidthPx <= 240) 240 else 480
+
+/** 缓存 key 只依赖路径与分桶宽度（封面重写/删除时由仓库显式失效），主线程零 stat() 系统调用。 */
 private fun coverCacheKey(file: File, targetWidthPx: Int): String =
-    "${file.absolutePath}|${file.length()}:${file.lastModified()}|$targetWidthPx"
+    "${file.absolutePath}|${coverWidthBucket(targetWidthPx)}"
 
 /**
- * Loads a cover through the process-wide [LruCache]. The fast path (cache hit) does only a single
- * synchronous `stat` during composition — deliberately, so a cover that was already decoded returns
- * on the first frame instead of flashing the fallback while an IO load spins up. Misses are decoded
- * on [Dispatchers.IO]; the file system is never touched synchronously beyond that stat.
+ * Loads a cover through the process-wide [LruCache]. Cache hits are pure memory lookups with zero
+ * main-thread filesystem I/O; misses decode on a bounded IO dispatcher with single-flight dedup.
  */
 @Composable
 fun rememberCoverBitmap(file: File, targetWidthPx: Int = DEFAULT_TARGET_WIDTH_PX): ImageBitmap? {
-    // 派生封面写入后（例如文字版 EPUB 首次打开时从 OPF 提取封面）只递增 revision，不轮询文件；
-    // 这里把 revision 纳入 key，书架下次组合就能换掉占位图。
     val revision by DerivedCoverRevision.revision.collectAsState()
-    // remember 只在 file/目标宽度/revision 变化时做一次 stat + 查表；命中即作为初始值同步返回，消除首帧闪烁。
-    val cached = remember(file, targetWidthPx, revision) { peekCoverBitmap(file, targetWidthPx) }
-    val bitmap by produceState<ImageBitmap?>(initialValue = cached, file, targetWidthPx, revision) {
-        // produceState 的 initialValue 只在首次生效，key 变化时要显式写回当前 composition 的命中值；
-        // 未命中才在 IO 线程解码。
-        value = cached ?: withContext(Dispatchers.IO) {
-            runCatching { loadCoverBitmap(file, targetWidthPx) }.getOrNull()?.asImageBitmap()
-        }
+    val bucket = coverWidthBucket(targetWidthPx)
+    val cached = remember(file.path, bucket, revision) { peekCoverBitmap(file, bucket) }
+    val bitmap by produceState<ImageBitmap?>(initialValue = cached, file.path, bucket, revision) {
+        value = cached ?: loadCoverBitmapSingleFlight(file, bucket)?.asImageBitmap()
     }
     return bitmap
 }
 
-/** 同步查缓存：只做 file.length()/lastModified() 的 stat，命中时零 IO 解码。 */
-private fun peekCoverBitmap(file: File, targetWidthPx: Int): ImageBitmap? =
-    coverCache.get(coverCacheKey(file, targetWidthPx))?.asImageBitmap()
+/** 纯内存查表，主线程零 I/O。 */
+private fun peekCoverBitmap(file: File, bucket: Int): ImageBitmap? =
+    coverCache.get(coverCacheKey(file, bucket))?.asImageBitmap()
 
-private fun loadCoverBitmap(file: File, targetWidthPx: Int): Bitmap? {
-    val key = coverCacheKey(file, targetWidthPx)
+private suspend fun loadCoverBitmapSingleFlight(file: File, bucket: Int): Bitmap? {
+    val key = coverCacheKey(file, bucket)
+    coverCache.get(key)?.let { return it }
+    val created = CompletableDeferred<Bitmap?>()
+    val existing = inFlightCovers.putIfAbsent(key, created)
+    if (existing != null) return existing.await()
+    return try {
+        val decoded = withContext(coverDecodeDispatcher) {
+            runCatching { decodeCoverBitmap(file, bucket, key) }.getOrNull()
+        }
+        created.complete(decoded)
+        decoded
+    } catch (t: Throwable) {
+        created.complete(null)
+        throw t
+    } finally {
+        inFlightCovers.remove(key, created)
+    }
+}
+
+private fun decodeCoverBitmap(file: File, bucket: Int, key: String): Bitmap? {
     coverCache.get(key)?.let { return it }
     if (!file.isFile) return null
 
@@ -99,7 +126,7 @@ private fun loadCoverBitmap(file: File, targetWidthPx: Int): Bitmap? {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
     val options = BitmapFactory.Options().apply {
-        inSampleSize = sampleSizeFor(bounds.outWidth, targetWidthPx)
+        inSampleSize = sampleSizeFor(bounds.outWidth, bucket)
         // Covers are JPEGs without alpha; 565 halves the cache footprint with no visible loss.
         inPreferredConfig = Bitmap.Config.RGB_565
     }

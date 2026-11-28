@@ -107,7 +107,7 @@ public class MobiReader {
 	}
 
 	private MobiContentHeader readMobiHeader(PDBHeader pdbHeader, byte[] mobiData) throws IOException {
-		return MobiContentHeader.readMobiHeader(mobiData, getRecordDataOffset(pdbHeader, 0), getRecordDataLength(pdbHeader, 0));
+		return MobiContentHeader.readMobiHeader(mobiData, getRecordDataOffset(pdbHeader, 0), getRecordDataLength(pdbHeader, 0, mobiData.length));
 	}
 
 	private List<MobiContent> readMobiContent(PDBHeader pdbHeader, MobiContentHeader mobiHeader, byte[] mobiData) throws IOException {
@@ -122,7 +122,7 @@ public class MobiReader {
 
 	private MobiContent createMobiContent(PDBHeader pdbHeader, MobiContentHeader mobiHeader, byte[] mobiData, int index) throws IOException {
 		long recordDataOffset = getRecordDataOffset(pdbHeader, index);
-		long recordDataLength = getRecordDataLength(pdbHeader, index);
+		long recordDataLength = getRecordDataLength(pdbHeader, index, mobiData.length);
 		CONTENT_TYPE type = evaluateType(pdbHeader, mobiHeader, index, mobiData, recordDataOffset, recordDataLength);
 		return readContent(mobiData, type, recordDataOffset, recordDataLength);
 	}
@@ -131,11 +131,11 @@ public class MobiReader {
 		return pdbHeader.getRecord(idx).getRecordDataOffset();
 	}
 
-	private long getRecordDataLength(PDBHeader pdbHeader, int idx) {
+	private long getRecordDataLength(PDBHeader pdbHeader, int idx, int totalLength) {
 		long start = pdbHeader.getRecord(idx).getRecordDataOffset();
 		if (pdbHeader.hasRecord(idx + 1)) {
-			return pdbHeader.getRecord(idx + 1).getRecordDataOffset() - start;
+			return Math.max(0L, pdbHeader.getRecord(idx + 1).getRecordDataOffset() - start);
 		}
-		return 0;
+		return Math.max(0L, totalLength - start);
 	}
 }

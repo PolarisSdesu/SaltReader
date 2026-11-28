@@ -7,7 +7,7 @@ use jni::sys::{jboolean, jstring};
 use jni::JNIEnv;
 
 use crate::html::{parse_html_blocks, set_image_placeholder, Block};
-use crate::layout::{layout_blocks, write_style};
+use crate::layout::{layout_blocks_with_chapters, write_style_precise};
 use crate::style::{parse_css, CssRule};
 
 #[unsafe(no_mangle)]
@@ -82,7 +82,8 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
 
     let mut blocks: Vec<Block> = Vec::new();
     let mut chapter_starts: Vec<usize> = Vec::new();
-    let mut css_rules: Vec<CssRule> = Vec::new();
+    // 缓存相同 <style> 块解析结果，避免每章重复解析同一套样式表；作用域严格限于单章。
+    let mut css_cache: HashMap<String, Vec<CssRule>> = HashMap::new();
     if let Ok(count) = env.get_array_length(&chapters) {
         for i in 0..count {
             if i > 0 {
@@ -90,22 +91,31 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
             }
             if let Ok(element) = env.get_object_array_element(&chapters, i) {
                 if element.is_null() {
+                    let _ = env.delete_local_ref(element);
                     continue;
                 }
                 let jstring: JString = JString::from(element);
-                let html: String = match env.get_string(&jstring) {
-                    Ok(value) => value.into(),
-                    Err(_) => continue,
-                };
-                // 章节自带 <style>：先抽取一次 CSS。
+                let html_opt: Option<String> = env.get_string(&jstring).ok().map(Into::into);
+                // 超过 512 章时必须及时释放每轮局部引用，避免 Android JNI local ref table overflow。
+                let _ = env.delete_local_ref(jstring);
+                let Some(html) = html_opt else { continue; };
+                // 章节自带 <style>：作用域收进单章并按内容复用解析结果。
+                let mut css_rules: Vec<CssRule> = Vec::new();
                 let mut cursor = 0usize;
                 while let Some(open) = html[cursor..].find("<style") {
                     let open = cursor + open;
                     let Some(gt) = html[open..].find('>') else { break };
                     let body_start = open + gt + 1;
                     let Some(close) = html[body_start..].find("</style>") else { break };
-                    css_rules.extend(parse_css(&html[body_start..body_start + close]));
-                    cursor = body_start + close + 7;
+                    let css_text = &html[body_start..body_start + close];
+                    if let Some(cached) = css_cache.get(css_text) {
+                        css_rules.extend(cached.iter().cloned());
+                    } else {
+                        let parsed = parse_css(css_text);
+                        css_cache.insert(css_text.to_string(), parsed.clone());
+                        css_rules.extend(parsed);
+                    }
+                    cursor = body_start + close + 8;
                 }
                 let mut base_after = 1.0f32;
                 blocks.extend(parse_html_blocks(&html, &css_rules, &mut base_after));
@@ -118,7 +128,7 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
     } else {
         width
     };
-    let pages = layout_blocks(
+    let (pages, chapter_start_pages) = layout_blocks_with_chapters(
         &blocks,
         &chapter_starts,
         width,
@@ -136,11 +146,22 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
     let estimated = pages
         .iter()
         .flat_map(|page| page.iter())
-        .map(|line| line.text.len() + 32)
+        .map(|line| line.text.len() + 36)
         .sum::<usize>()
-        .max(64);
+        .max(64)
+        + chapter_start_pages.len() * 6;
     let mut out = String::with_capacity(estimated);
     use std::fmt::Write as _;
+    if !chapter_start_pages.is_empty() {
+        out.push('\u{001E}');
+        for (idx, page_num) in chapter_start_pages.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{page_num}");
+        }
+        out.push('\u{001F}');
+    }
     for (page_index, page) in pages.iter().enumerate() {
         if page_index > 0 {
             out.push('\u{0}');
@@ -150,12 +171,12 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
                 out.push('\n');
             }
             if let Some(image_id) = line.image {
-                out.push('\u{3}');
+                out.push('\u{7}');
                 let _ = write!(
                     out,
-                    "{:05}{:02}",
+                    "{:05}{:03}",
                     image_id,
-                    (line.gap_em * 10.0).round().clamp(0.0, 99.0) as u32,
+                    (line.gap_em * 100.0).round().clamp(0.0, 999.0) as u32,
                 );
                 continue;
             }
@@ -173,8 +194,8 @@ pub extern "system" fn Java_moe_gbxin_saltreader_data_NativeTextLayout_paginateH
                 }
                 let _ = write!(out, "{:02}{:02}{}", meta.col, meta.cols, flags);
             }
-            out.push('\u{1}');
-            write_style(&mut out, &line.style, line.line_height_factor, line.gap_em);
+            out.push('\u{6}');
+            write_style_precise(&mut out, &line.style, line.line_height_factor, line.gap_em);
             out.push_str(&line.text);
         }
     }

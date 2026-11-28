@@ -28,10 +28,26 @@ class MobiContentRecordFactory {
 		return new MobiContent(new byte[] {0,0}, CONTENT_TYPE.END_OF_TEXT);
 	}
 	
+	private static final byte[] EMPTY_BYTES = new byte[0];
+
 	static MobiContent readContent(byte[] mobiData, CONTENT_TYPE type, long recordDataOffset, long recordDataLength) throws IOException {
+		// SaltReader only reads text content, cover/thumbnail, and index records; skip copying
+		// large unused image/SRCS/audio/video records to avoid 3-4x heap amplification.
+		if (type != CONTENT_TYPE.CONTENT
+				&& type != CONTENT_TYPE.COVER
+				&& type != CONTENT_TYPE.THUMBNAIL
+				&& type != CONTENT_TYPE.INDEX
+				&& type != CONTENT_TYPE.END_OF_TEXT) {
+			return create(EMPTY_BYTES, type);
+		}
 		byte[] mobiContent = getBytes(mobiData, (int) recordDataOffset, (int) recordDataLength);
-		if(type == CONTENT_TYPE.INDEX) {
-			return new MobiContentIndex(mobiContent);
+		if (type == CONTENT_TYPE.INDEX) {
+			try {
+				return new MobiContentIndex(mobiContent);
+			} catch (RuntimeException ignored) {
+				// Corrupt INDX record: fall back to raw content so the book text remains readable.
+				return create(EMPTY_BYTES, CONTENT_TYPE.UNKNOWN);
+			}
 		}
 		return create(mobiContent, type);
 	}
@@ -41,39 +57,74 @@ class MobiContentRecordFactory {
 	}
 	
 	static CONTENT_TYPE evaluateType(PDBHeader pdbHeader, MobiContentHeader mobiHeader, int index, byte[] mobiData, long recordDataOffset, long recordDataLength) {
-		byte[] content = getBytes(mobiData, (int) recordDataOffset, (int) recordDataLength);
-		if(isContentRecord(mobiHeader, index)) {
+		if (isContentRecord(mobiHeader, index)) {
 			return CONTENT_TYPE.CONTENT;
-		} else if(isIndexRecord(content)) {
+		}
+		int offset = (int) recordDataOffset;
+		int length = (int) Math.min(recordDataLength, Math.max(0, mobiData.length - offset));
+		if (matchesMagic(mobiData, offset, length, 'I', 'N', 'D', 'X')) {
 			return CONTENT_TYPE.INDEX;
-		} else if(isEndOfTextRecord(mobiHeader, index, content)) {
+		} else if (mobiHeader.getRecordCount() + 1 == index
+				&& length == 2
+				&& offset + 1 < mobiData.length
+				&& mobiData[offset] == 0
+				&& mobiData[offset + 1] == 0) {
 			return CONTENT_TYPE.END_OF_TEXT;
-		} else if(isTagxRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'T', 'A', 'G', 'X')) {
 			return CONTENT_TYPE.TAGX;
-		} else if(isFlisRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'F', 'L', 'I', 'S')) {
 			return CONTENT_TYPE.FLIS;
-		} else if(isFcisRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'F', 'C', 'I', 'S')) {
 			return CONTENT_TYPE.FCIS;
-		} else if(isFdstRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'F', 'D', 'S', 'T')) {
 			return CONTENT_TYPE.FDST;
-		} else if(isDatpRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'D', 'A', 'T', 'P')) {
 			return CONTENT_TYPE.DATP;
-		} else if(isSrcsRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'S', 'R', 'C', 'S')) {
 			return CONTENT_TYPE.SRCS;
-		} else if(isCmetRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'C', 'M', 'E', 'T')) {
 			return CONTENT_TYPE.CMET;
-		} else if(isAudiRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'A', 'U', 'D', 'I')) {
 			return CONTENT_TYPE.AUDI;
-		} else if(isVideRecord(content)) {
+		} else if (matchesMagic(mobiData, offset, length, 'V', 'I', 'D', 'E')) {
 			return CONTENT_TYPE.VIDE;
-		} else if(isCover(mobiHeader, index)) {
+		} else if (isCover(mobiHeader, index)) {
 			return CONTENT_TYPE.COVER;
-		} else if(isThumbnail(mobiHeader, index)) {
+		} else if (isThumbnail(mobiHeader, index)) {
 			return CONTENT_TYPE.THUMBNAIL;
-		} else if(isImage(content)) {
+		} else if (isImageAt(mobiData, offset, length)) {
 			return CONTENT_TYPE.IMAGE;
 		}
 		return CONTENT_TYPE.UNKNOWN;
+	}
+
+	private static boolean matchesMagic(byte[] data, int offset, int length, char c0, char c1, char c2, char c3) {
+		return length >= 4
+				&& offset >= 0
+				&& offset + 4 <= data.length
+				&& data[offset] == (byte) c0
+				&& data[offset + 1] == (byte) c1
+				&& data[offset + 2] == (byte) c2
+				&& data[offset + 3] == (byte) c3;
+	}
+
+	private static boolean isImageAt(byte[] data, int offset, int length) {
+		if (length <= 4 || offset < 0 || offset + 4 > data.length) {
+			return false;
+		}
+		int b1 = data[offset] & 0xFF;
+		int b2 = data[offset + 1] & 0xFF;
+		int b3 = data[offset + 2] & 0xFF;
+		int b4 = data[offset + 3] & 0xFF;
+		return (b1 == 0x47 && b2 == 0x49)
+				|| (b1 == 0x89 && b2 == 0x50)
+				|| (b1 == 0xFF && (b2 == 0xD8 || b2 == 0xD9))
+				|| (b1 == 0x42 && b2 == 0x4D)
+				|| (b1 == 0x4D && b2 == 0x4D)
+				|| (b1 == 0x49 && b2 == 0x49)
+				|| (b1 == 0x38 && b2 == 0x42)
+				|| (b1 == 0x50 && b2 >= 0x31 && b2 <= 0x36)
+				|| (b1 == 0x97 && b2 == 0x4A && b3 == 0x42 && b4 == 0x32);
 	}
 	
 	private static boolean isContentRecord(MobiContentHeader mobiHeader, int index) {

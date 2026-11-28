@@ -52,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -170,10 +171,18 @@ internal fun NativeTextReaderContent(
     val chromeContentColor = chromeColors.content
     val pageIndicatorColor = chromeColors.indicator
 
-    // 与 WebView 阅读器使用同一口径（chapterHtmlCost），否则同一 progressOffset
-    // 除出来的比例不同，重开书会从第一页开始并覆盖已保存进度。
+    // 与 WebView 阅读器及 LibraryRepository.syncEpubTextStats 使用完全一致的可见字符口径，
+    // 切换阅读引擎时 progressOffset / totalChars 分母严格对齐，不再跳页或污染书库。
     val chapterChars = remember(chapters) {
-        LongArray(chapters.size) { index -> chapterHtmlCost(chapters[index].html) }
+        LongArray(chapters.size) { index ->
+            val chapter = chapters[index]
+            val weight = when {
+                chapter.charCount > 0 -> chapter.charCount.toLong()
+                chapter.imageOnly -> 1L
+                else -> chapter.html.length.toLong()
+            }
+            weight.coerceAtLeast(1L)
+        }
     }
     val chapterPrefix = remember(chapterChars) {
         val prefix = LongArray(chapterChars.size + 1)
@@ -240,6 +249,7 @@ internal fun NativeTextReaderContent(
     val rightPadPx = with(density) { pageMarginRightDp.dp.toPx() }
     // 字体解析可能涉及读取/复制用户字体文件，放到排版的 IO 协程里做。
     var typefaceState by remember { mutableStateOf<Typeface?>(null) }
+    var monoTypefaceState by remember { mutableStateOf<Typeface?>(null) }
 
     var pageArea by remember { mutableStateOf(IntSize.Zero) }
     var pageIndex by remember(book.id) { mutableIntStateOf(-1) }
@@ -259,6 +269,9 @@ internal fun NativeTextReaderContent(
         settings.readerPageMarginDp,
         settings.readerFontFamily,
         settings.readerCustomFont,
+        settings.readerFontHei,
+        settings.readerFontSong,
+        settings.readerFontMono,
         settings.readerFontFallback1,
         settings.readerFontFallback2,
         settings.readerFontFallback3,
@@ -283,7 +296,9 @@ internal fun NativeTextReaderContent(
             delay(100)
             ensureActive()
             val typeface = nativeTypeface(context, settings)
+            val monoTypeface = nativeMonoTypeface(context, settings)
             typefaceState = typeface
+            monoTypefaceState = monoTypeface
             val built0 = buildNativePageSet(
                 chapters,
                 width,
@@ -407,23 +422,26 @@ internal fun NativeTextReaderContent(
             }
     }
 
-    // 纵向模式没有“页”的概念：用连续滚动比例显示进度。
-    val verticalFraction = if (settings.readerMode == ReaderMode.VERTICAL && totalPages > 0) {
-        // 与 WebView 的 scrollTop/(scrollHeight-clientHeight) 对齐：末页起始即 100%。
-        val layoutInfo = verticalListState.layoutInfo
-        val firstIndex = verticalListState.firstVisibleItemIndex
-        val firstItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstIndex }
-        val viewportStart = layoutInfo.viewportStartOffset
-        val itemSize = firstItem?.size?.coerceAtLeast(1) ?: 1
-        val consumed = if (firstItem != null) {
-            (viewportStart - firstItem.offset).toFloat().coerceIn(0f, itemSize.toFloat())
-        } else {
-            verticalListState.firstVisibleItemScrollOffset.toFloat()
+    // 纵向模式没有“页”的概念：用 derivedStateOf 隔离 LazyListState 滚动状态，避免每帧触发顶层重组。
+    val verticalFraction by remember(settings.readerMode, totalPages, pageRatio) {
+        derivedStateOf {
+            if (settings.readerMode == ReaderMode.VERTICAL && totalPages > 0) {
+                val layoutInfo = verticalListState.layoutInfo
+                val firstIndex = verticalListState.firstVisibleItemIndex
+                val firstItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstIndex }
+                val viewportStart = layoutInfo.viewportStartOffset
+                val itemSize = firstItem?.size?.coerceAtLeast(1) ?: 1
+                val consumed = if (firstItem != null) {
+                    (viewportStart - firstItem.offset).toFloat().coerceIn(0f, itemSize.toFloat())
+                } else {
+                    verticalListState.firstVisibleItemScrollOffset.toFloat()
+                }
+                val position = firstIndex + consumed / itemSize
+                (position / (totalPages - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
+            } else {
+                pageRatio
+            }
         }
-        val position = firstIndex + consumed / itemSize
-        (position / (totalPages - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
-    } else {
-        pageRatio
     }
     val isVerticalMode = settings.readerMode == ReaderMode.VERTICAL
 
@@ -479,8 +497,24 @@ internal fun NativeTextReaderContent(
     }
 
     val chapterIndex = remember(pageIndex, pageSet, chapterPrefix, totalChars) {
-        if (pageSet == null || pageIndex < 0 || totalPages <= 0) {
+        val currentSet = pageSet
+        if (currentSet == null || pageIndex < 0 || totalPages <= 0) {
             0
+        } else if (currentSet.chapterStartPages.size == chapters.size && chapters.isNotEmpty()) {
+            val starts = currentSet.chapterStartPages
+            var lo = 0
+            var hi = starts.lastIndex
+            var ans = 0
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (starts[mid] <= safePageIndex) {
+                    ans = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            ans
         } else {
             val offset = (pageRatio * totalChars.toFloat()).toLong()
                 .coerceIn(0L, (totalChars - 1L).coerceAtLeast(0L))
@@ -596,7 +630,8 @@ internal fun NativeTextReaderContent(
     }
 
     val activeTypeface = typefaceState ?: Typeface.SANS_SERIF
-    val paintCache = remember(activeTypeface, fontSizePx, readerTextColor) { HashMap<Long, Paint>() }
+    val activeMonoTypeface = monoTypefaceState ?: Typeface.MONOSPACE
+    val paintCache = remember(activeTypeface, activeMonoTypeface, fontSizePx, readerTextColor) { HashMap<Long, Paint>() }
     fun paintFor(line: NativeLine): Paint {
         val key = (line.sizeRatio * 1000).toLong() * 1000 +
             (if (line.bold) 1L else 0L) * 100 +
@@ -605,14 +640,14 @@ internal fun NativeTextReaderContent(
         return paintCache.getOrPut(key) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = fontSizePx * line.sizeRatio
-                typeface = if (line.mono) Typeface.MONOSPACE else activeTypeface
+                typeface = if (line.mono) activeMonoTypeface else activeTypeface
                 isFakeBoldText = line.bold
                 textSkewX = if (line.italic) -0.25f else 0f
                 color = readerTextColor.toArgbCompat()
             }
         }
     }
-    val richPaintCache = remember(activeTypeface, fontSizePx, readerTextColor) { HashMap<Long, Paint>() }
+    val richPaintCache = remember(activeTypeface, activeMonoTypeface, fontSizePx, readerTextColor) { HashMap<Long, Paint>() }
     fun richPaintFor(
         line: NativeLine,
         bold: Boolean,
@@ -631,7 +666,7 @@ internal fun NativeTextReaderContent(
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 // WebView: 行内代码 0.92em；块级 pre 保持 1em。
                 textSize = fontSizePx * line.sizeRatio * (if (mono && !line.mono) 0.92f else 1f)
-                typeface = if (mono) Typeface.MONOSPACE else activeTypeface
+                typeface = if (mono) activeMonoTypeface else activeTypeface
                 isFakeBoldText = bold || line.bold
                 textSkewX = if (italic || line.italic) -0.25f else 0f
                 isUnderlineText = underline
@@ -993,8 +1028,13 @@ internal fun NativeTextReaderContent(
     fun jumpToChapter(index: Int) {
         if (totalPages <= 0) return
         val safe = index.coerceIn(0, chapters.size - 1)
-        val ratio = (chapterPrefix[safe].toFloat() / totalChars.toFloat()).coerceIn(0f, 1f)
-        pageIndex = (ratio * (totalPages - 1)).roundToInt().coerceIn(0, totalPages - 1)
+        val exact = pageSet?.chapterStartPages?.getOrNull(safe)
+        pageIndex = if (exact != null) {
+            exact.coerceIn(0, totalPages - 1)
+        } else {
+            val ratio = (chapterPrefix[safe].toFloat() / totalChars.toFloat()).coerceIn(0f, 1f)
+            (ratio * (totalPages - 1)).roundToInt().coerceIn(0, totalPages - 1)
+        }
         requestVerticalJump(pageIndex)
     }
 
@@ -1487,15 +1527,7 @@ internal fun NativeTextReaderContent(
                                     if (line.tableCol == line.tableCols - 1) {
                                         yTop += lineBox
                                     }
-                                } else if (
-                                    baseline + fontMetrics.descent <=
-                                    if (settings.readerMode == ReaderMode.VERTICAL) {
-                                        // 纵向模式每个 item 只有内容高度，没有页底留白，不能按底部页边距裁字。
-                                        size.height + 1f
-                                    } else {
-                                        size.height - bottomPadPx + 1f
-                                    }
-                                ) {
+                                } else {
                                     val indent = line.leftIndentEm * fontSizePx
                                     when (line.align) {
                                         1 -> {
@@ -1530,8 +1562,6 @@ internal fun NativeTextReaderContent(
                                             canvas.nativeCanvas.drawText(line.text, contentLeft + indent, baseline, paint)
                                         }
                                     }
-                                    yTop += lineBox
-                                } else {
                                     yTop += lineBox
                                 }
                             }
@@ -1743,6 +1773,7 @@ internal fun NativeTextReaderContent(
             } else {
                 HorizontalPager(
                     state = pagerState,
+                    reverseLayout = rtl,
                     modifier = Modifier.fillMaxSize(),
                     userScrollEnabled = activePanel == ReaderChromePanel.NONE && selectionPage < 0,
                     beyondViewportPageCount = 1,
@@ -1910,7 +1941,10 @@ internal fun NativeTextReaderContent(
                         },
                         onOpenSettings = {
                             activePanel = ReaderChromePanel.NONE
-                            context.startActivity(Intent(context, ReaderSettingsActivity::class.java))
+                            context.startActivity(
+                                Intent(context, ReaderSettingsActivity::class.java)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                            )
                         },
                         showTypography = true,
                         onTypographyToggle = {
@@ -1963,11 +1997,17 @@ internal fun NativeTextReaderContent(
                             onSettingsChange = onSettingsChange,
                             onOpenAdvanced = {
                                 activePanel = ReaderChromePanel.NONE
-                                context.startActivity(Intent(context, ReaderSettingsActivity::class.java))
+                                context.startActivity(
+                                    Intent(context, ReaderSettingsActivity::class.java)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                                )
                             },
                             onOpenFontSettings = {
                                 activePanel = ReaderChromePanel.NONE
-                                context.startActivity(Intent(context, ReaderFontSettingsActivity::class.java))
+                                context.startActivity(
+                                    Intent(context, ReaderFontSettingsActivity::class.java)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                                )
                             },
                             containerColor = chromeBarColor,
                             contentColor = chromeContentColor,

@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -160,17 +161,75 @@ object EpubTextAnalyzer {
         return decodeEntities(text)
     }
 
-    /** 可见字符数：标签、实体与空白都不计入（CJK 一个字算一个字符）。 */
+    /** 单遍零分配统计可见字符数：跳过 script/style/注释/标签/空白，命名或数字实体按 1 字符计（&nbsp; 跳过）。 */
     fun visibleTextLength(html: String): Int {
-        val text = visibleText(html)
+        val len = html.length
+        var i = 0
         var count = 0
-        var index = 0
-        while (index < text.length) {
-            val codePoint = text.codePointAt(index)
-            if (!Character.isWhitespace(codePoint) && !Character.isSpaceChar(codePoint)) count++
-            index += Character.charCount(codePoint)
+        while (i < len) {
+            val ch = html[i]
+            if (ch == '<') {
+                if (html.regionMatches(i, "<!--", 0, 4)) {
+                    val end = html.indexOf("-->", i + 4)
+                    i = if (end < 0) len else end + 3
+                    continue
+                }
+                if (matchesTagStart(html, i, "script")) {
+                    val end = findClosingTag(html, i + 7, "script")
+                    i = if (end < 0) len else end
+                    continue
+                }
+                if (matchesTagStart(html, i, "style")) {
+                    val end = findClosingTag(html, i + 6, "style")
+                    i = if (end < 0) len else end
+                    continue
+                }
+                val gt = html.indexOf('>', i + 1)
+                i = if (gt < 0) len else gt + 1
+                continue
+            }
+            if (ch == '&') {
+                val semi = html.indexOf(';', i + 1)
+                if (semi > i + 1 && semi - i <= 12) {
+                    if (!html.regionMatches(i, "&nbsp;", 0, 6, ignoreCase = true) &&
+                        !html.regionMatches(i, "&#160;", 0, 6) &&
+                        !html.regionMatches(i, "&#xa0;", 0, 6, ignoreCase = true)
+                    ) {
+                        count++
+                    }
+                    i = semi + 1
+                    continue
+                }
+            }
+            val cp = html.codePointAt(i)
+            if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp)) count++
+            i += Character.charCount(cp)
         }
         return count
+    }
+
+    private fun matchesTagStart(html: String, index: Int, tag: String): Boolean {
+        val end = index + 1 + tag.length
+        if (end > html.length) return false
+        if (!html.regionMatches(index + 1, tag, 0, tag.length, ignoreCase = true)) return false
+        if (end == html.length) return true
+        val next = html[end]
+        return next == '>' || next == '/' || next.isWhitespace()
+    }
+
+    private fun findClosingTag(html: String, fromIndex: Int, tag: String): Int {
+        var pos = fromIndex
+        while (pos < html.length) {
+            val lt = html.indexOf("</", pos)
+            if (lt < 0) return -1
+            val after = lt + 2
+            if (html.regionMatches(after, tag, 0, tag.length, ignoreCase = true)) {
+                val gt = html.indexOf('>', after + tag.length)
+                return if (gt < 0) -1 else gt + 1
+            }
+            pos = after
+        }
+        return -1
     }
 
     /** 纯图片页：没有任何可见文字，且至少有一个 img。 */
@@ -284,12 +343,68 @@ object EpubTocParser {
     )
     private val WHITESPACE = Regex("\\s+")
 
-    /** 解析 toc.ncx 的 navMap；嵌套 navPoint 也会被逐个取出。 */
-    fun ncxTargets(xml: String): List<TocTarget> = NCX_NAV_POINT.findAll(xml).mapNotNull { match ->
-        val href = match.groupValues[2].ifEmpty { match.groupValues[3] }
-        if (href.isBlank()) return@mapNotNull null
-        TocTarget(href, cleanLabel(match.groupValues[1]))
-    }.toList()
+    /** 线性扫描 toc.ncx 的 navPoint，避免无 <content> 父卷节点触发回溯并吞掉首子章节。 */
+    fun ncxTargets(xml: String): List<TocTarget> {
+        val results = ArrayList<TocTarget>()
+        val textStack = ArrayDeque<String?>()
+        var pos = 0
+        val len = xml.length
+        while (pos < len) {
+            val lt = xml.indexOf('<', pos)
+            if (lt < 0) break
+            val gt = xml.indexOf('>', lt + 1)
+            if (gt < 0) break
+            val tag = xml.substring(lt + 1, gt).trim()
+            pos = gt + 1
+            if (tag.isEmpty() || tag[0] == '!' || tag[0] == '?') continue
+            val closing = tag[0] == '/'
+            val nameStart = if (closing) 1 else 0
+            var nameEnd = nameStart
+            while (nameEnd < tag.length && !tag[nameEnd].isWhitespace() && tag[nameEnd] != '/') nameEnd++
+            val rawName = tag.substring(nameStart, nameEnd)
+            val localName = rawName.substringAfter(':').lowercase()
+            when {
+                !closing && localName == "navpoint" -> textStack.addLast(null)
+                closing && localName == "navpoint" -> if (textStack.isNotEmpty()) textStack.removeLast()
+                !closing && localName == "text" && !tag.endsWith("/") -> {
+                    val closeIdx = findCloseTag(xml, pos, "text")
+                    if (closeIdx >= 0) {
+                        val label = cleanLabel(xml.substring(pos, closeIdx))
+                        if (textStack.isNotEmpty() && textStack.last() == null) {
+                            textStack.removeLast()
+                            textStack.addLast(label)
+                        }
+                        val closeGt = xml.indexOf('>', closeIdx)
+                        pos = if (closeGt < 0) len else closeGt + 1
+                    }
+                }
+                !closing && localName == "content" -> {
+                    val src = parseAttributes(xml.substring(lt, gt + 1))["src"]
+                    val label = textStack.lastOrNull()
+                    if (!src.isNullOrBlank() && label != null) {
+                        results += TocTarget(src, label)
+                        textStack.removeLast()
+                        textStack.addLast(null)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private fun findCloseTag(xml: String, from: Int, localName: String): Int {
+        var pos = from
+        while (pos < xml.length) {
+            val idx = xml.indexOf("</", pos)
+            if (idx < 0) return -1
+            val gt = xml.indexOf('>', idx + 2)
+            if (gt < 0) return -1
+            val name = xml.substring(idx + 2, gt).trim().substringAfter(':').lowercase()
+            if (name == localName) return idx
+            pos = gt + 1
+        }
+        return -1
+    }
 
     /**
      * 解析 EPUB3 nav.xhtml 里 `epub:type="toc"` 的目录；没有该 nav 时退化为全文档的 a 标签。
@@ -773,18 +888,21 @@ internal object EpubIndexer {
             ?.imageEntries
             .orEmpty()
 
-    /** 按 spine 顺序提取并清洗文字章节；失败返回空列表。 */
+    /** 按 spine 顺序提取并清洗文字章节；不再保留原始 raw，降低并发提取峰值内存。 */
     private class ParsedChapter(
         val item: SpineItem,
-        val raw: String,
         val html: String,
+        val fallbackTitle: String?,
+        val charCount: Int,
         val imageOnly: Boolean,
+        val hasTitleElement: Boolean,
+        val firstTextPreview: String,
     )
 
     /**
      * 读取并清洗全部章节。逐章解压/正则/图片内联都是 CPU 与 I/O 混合开销，且各章互不依赖：
-     * 用有界并发（[CHAPTER_EXTRACT_CONCURRENCY]）并行处理后按 spine 顺序重组，
-     * 大文字书首次打开可省掉一半以上的提取时间。目录标题的"向后继承"仍在顺序阶段完成。
+     * 先做纯文本清洗与字数/标题分析，最后才内联 Base64 图片（并复用跨章重复小图），
+     * 避免在膨胀后的大字符串上反复跑正则。
      */
     suspend fun loadChapters(reader: RemoteZipReader): List<EbookChapter> {
         val opf = runCatching { readOpf(reader) }.getOrNull() ?: return emptyList()
@@ -792,6 +910,7 @@ internal object EpubIndexer {
             ?: return emptyList()
         val tocTitles = runCatching { loadTocTitles(reader, opf, available) }.getOrDefault(emptyMap())
         val inlineBudget = InlineBudget(MAX_INLINE_TOTAL_BYTES)
+        val imageCache = ConcurrentHashMap<String, String>()
         val spine = opf.spineItems.filter { it.isXhtml }
         val parsed: List<ParsedChapter?> = coroutineScope {
             val limiter = Semaphore(CHAPTER_EXTRACT_CONCURRENCY)
@@ -802,9 +921,32 @@ internal object EpubIndexer {
                             val bytes = reader.readEntry(item.entryName, MAX_CHAPTER_BYTES)
                                 ?: return@runCatching null
                             val raw = bytes.toString(Charsets.UTF_8)
-                            val html = sanitizeChapter(raw, dirOf(item.entryName), reader, available, inlineBudget)
+                            val cleaned = sanitizeChapterText(raw)
+                            if (cleaned.isBlank()) return@runCatching null
+                            val charCount = EpubTextAnalyzer.visibleTextLength(cleaned)
+                            val hasImg = IMG_TAG.containsMatchIn(cleaned)
+                            val imageOnly = charCount == 0 && hasImg
+                            val fallbackTitle = if (imageOnly) null else (extractTitle(raw) ?: extractTitle(cleaned))
+                            val hasTitleElement = !imageOnly && EpubTextAnalyzer.startsWithTitleElement(cleaned)
+                            val preview = if (imageOnly || hasTitleElement) "" else cleaned.take(512)
+                            val html = finishChapterWithImages(
+                                cleaned,
+                                dirOf(item.entryName),
+                                reader,
+                                available,
+                                inlineBudget,
+                                imageCache,
+                            )
                             if (html.isBlank()) return@runCatching null
-                            ParsedChapter(item, raw, html, EpubTextAnalyzer.isImageOnly(html))
+                            ParsedChapter(
+                                item = item,
+                                html = html,
+                                fallbackTitle = fallbackTitle,
+                                charCount = if (imageOnly) 0 else charCount,
+                                imageOnly = imageOnly,
+                                hasTitleElement = hasTitleElement,
+                                firstTextPreview = preview,
+                            )
                         }.getOrNull()
                     }
                 }
@@ -825,16 +967,15 @@ internal object EpubIndexer {
                 imageOnly -> null
                 pendingTitle != null -> pendingTitle
                 // 兜底：章节文档头部 <title> 或正文 h1/h2。
-                else -> extractTitle(entry.raw) ?: extractTitle(entry.html)
+                else -> entry.fallbackTitle
             }
-            val charCount = if (imageOnly) 0 else EpubTextAnalyzer.visibleTextLength(entry.html)
             val showHeading = !imageOnly &&
-                !EpubTextAnalyzer.startsWithTitleElement(entry.html) &&
-                !EpubTextAnalyzer.startsWithTitleText(entry.html, title)
+                !entry.hasTitleElement &&
+                !EpubTextAnalyzer.startsWithTitleText(entry.firstTextPreview, title)
             chapters += EbookChapter(
                 title = title,
                 html = entry.html,
-                charCount = charCount,
+                charCount = entry.charCount,
                 imageOnly = imageOnly,
                 showHeading = showHeading,
             )
@@ -951,28 +1092,42 @@ internal object EpubIndexer {
     // 章节清洗
     // ------------------------------------------------------------------
 
-    private fun sanitizeChapter(
-        raw: String,
-        baseDir: String,
-        reader: RemoteZipReader,
-        available: Set<String>,
-        inlineBudget: InlineBudget,
-    ): String {
+    /** 清洗 MOBI 自带的 HTML（去掉脚本/事件/远程资源/mbp 分页伪标签），保留原有段落结构。 */
+    fun sanitizeMobiHtml(raw: String): String {
+        var html = sanitizeChapterText(raw)
+        html = MBP_PAGEBREAK.replace(html, "<hr/>")
+        if (html.length > MAX_CHAPTER_OUTPUT_CHARS) html = html.take(MAX_CHAPTER_OUTPUT_CHARS)
+        return html.trim()
+    }
+
+    /** 第一阶段纯文本/标签清洗（在内联 Base64 图片之前运行，避免在数 MB 字符串上跑正则）。 */
+    private fun sanitizeChapterText(raw: String): String {
         var html = raw
-        // 6 个块级标签合并成一次 alternation 替换，link/embed 两个自闭合标签合并成一次：
-        // 原来 8 遍全串 Regex.replace 各自生成一个新 String，合并后只遍历 2 遍。
+        // 6 个块级标签合并成一次 alternation 替换，link/embed 两个自闭合标签合并成一次。
         html = BLOCK_TAGS.replace(html, "")
         html = SELF_CLOSING_TAGS.replace(html, "")
         html = EVENT_ATTRIBUTE.replace(html, "")
         // 只保留 body 正文，避免把 html/head 嵌套进阅读器模板。
         BODY_BLOCK.find(html)?.let { match -> html = match.groupValues[1] }
-        html = inlineImages(html, baseDir, reader, available, inlineBudget)
         // 远程资源：去掉 http(s)/协议相对 url 的属性与 CSS url()
         html = REMOTE_ATTRIBUTE.replace(html, "")
         html = SRCSET_ATTRIBUTE.replace(html, "")
         html = REMOTE_CSS_URL.replace(html, "none")
         html = XML_DECLARATION.replace(html, "")
         html = DOCTYPE.replace(html, "")
+        return html.trim()
+    }
+
+    /** 第二阶段：将本地图片转为 data URI 内联，最后做总长度兜底。 */
+    private fun finishChapterWithImages(
+        cleaned: String,
+        baseDir: String,
+        reader: RemoteZipReader,
+        available: Set<String>,
+        inlineBudget: InlineBudget,
+        imageCache: ConcurrentHashMap<String, String>,
+    ): String {
+        var html = inlineImages(cleaned, baseDir, reader, available, inlineBudget, imageCache)
         if (html.length > MAX_CHAPTER_OUTPUT_CHARS) {
             html = IMG_TAG.replace(html, "")
             if (html.length > MAX_CHAPTER_OUTPUT_CHARS) html = html.take(MAX_CHAPTER_OUTPUT_CHARS)
@@ -982,9 +1137,7 @@ internal object EpubIndexer {
 
     /**
      * 本地图片转 data URI 内联；远程/读取失败则移除该 img。
-     *
-     * 大图先降采样再以 JPEG 重编码（见 [prepareInlineImage]），既保证彩色插页能进入正文，
-     * 又把章节 HTML 体积/内存控制在预算内。
+     * 同一本书跨章复用的装饰图/小图按条目名缓存，避免重复解压与重编码。
      */
     private fun inlineImages(
         html: String,
@@ -992,10 +1145,12 @@ internal object EpubIndexer {
         reader: RemoteZipReader,
         available: Set<String>,
         inlineBudget: InlineBudget,
+        imageCache: ConcurrentHashMap<String, String>,
     ): String = IMG_TAG.replace(html) { match ->
         val src = parseAttributes(match.value)["src"] ?: return@replace ""
         if (isRemote(src) || src.startsWith("data:", ignoreCase = true)) return@replace ""
         val entry = resolveEntry(baseDir, src, available) ?: return@replace ""
+        imageCache[entry]?.let { return@replace it }
         if (inlineBudget.remainingBytes() <= 0L) return@replace ""
         val bytes = runCatching {
             reader.readEntry(entry, MAX_INLINE_IMAGE_SOURCE_BYTES)
@@ -1004,7 +1159,9 @@ internal object EpubIndexer {
         if (!inlineBudget.tryReserve(prepared.data.size.toLong())) return@replace ""
         val base64 = runCatching { Base64.getEncoder().encodeToString(prepared.data) }.getOrNull()
             ?: return@replace ""
-        "<img src=\"data:${prepared.mime};base64,$base64\" alt=\"\"/>"
+        val tag = "<img src=\"data:${prepared.mime};base64,$base64\" alt=\"\"/>"
+        if (prepared.data.size <= 256 * 1024) imageCache.putIfAbsent(entry, tag)
+        tag
     }
 
     /** 内联后的图片字节与 MIME。 */
@@ -1153,12 +1310,13 @@ internal object EpubIndexer {
     private val SELF_CLOSING_TAGS = Regex("<(?:link|embed)\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val EVENT_ATTRIBUTE = Regex("""(?i)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*')""")
     private val REMOTE_ATTRIBUTE =
-        Regex("""(?i)\s+(?:src|href|poster)\s*=\s*("(?:https?:)?//[^"]*"|'(?:https?:)?//[^']*')""")
+        Regex("""(?i)\s+(?:src|href|poster)\s*=\s*("(?:(?:https?:)?//|javascript:|vbscript:)[^"]*"|'(?:(?:https?:)?//|javascript:|vbscript:)[^']*')""")
     private val SRCSET_ATTRIBUTE = Regex("""(?i)\s+srcset\s*=\s*("[^"]*"|'[^']*')""")
     private val REMOTE_CSS_URL = Regex("""(?i)url\(\s*(['"]?)(?:https?:)?//[^)]*\)""")
     private val XML_DECLARATION = Regex("(?is)<\\?xml.*?\\?>")
     private val DOCTYPE = Regex("(?is)<!DOCTYPE.*?>")
     private val BODY_BLOCK = Regex("""<body\b[^>]*>([\s\S]*?)</body\s*>""", RegexOption.IGNORE_CASE)
+    private val MBP_PAGEBREAK = Regex("(?i)<mbp:pagebreak\\b[^>]*/?>")
 }
 
 // ---------------------------------------------------------------------------

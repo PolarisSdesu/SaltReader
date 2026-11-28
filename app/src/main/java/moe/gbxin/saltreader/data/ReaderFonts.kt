@@ -42,9 +42,11 @@ enum class ReaderFontRole { CUSTOM, HEI, SONG, MONO, FALLBACK1, FALLBACK2, FALLB
 
 /** 字体引用的 JSON 编解码；旧版本/损坏的值一律当成"未选择"。 */
 object ReaderFontCodec {
-    private val json = Json {
-        encodeDefaults = true
-        ignoreUnknownKeys = true
+    private val json by lazy {
+        Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = true
+        }
     }
 
     fun encode(ref: ReaderFontRef?): String? =
@@ -218,7 +220,7 @@ object ReaderFonts {
      * 配置（family/alias 的 name），得到的名字正是 Typeface 与 WebView 能解析的。
      * 配置读不到时退回常见字体族名，不影响阅读器本身。
      */
-    fun systemFonts(): List<ReaderFontRef> {
+    private val cachedSystemFonts: List<ReaderFontRef> by lazy {
         val families = LinkedHashSet<String>()
         for (path in FONT_CONFIG_FILES) {
             val file = File(path)
@@ -228,10 +230,12 @@ object ReaderFonts {
                 .onFailure { error -> Log.w(TAG, "字体配置读取失败: $path", error) }
         }
         val names = families.takeIf { it.isNotEmpty() } ?: LEGACY_SYSTEM_FONTS
-        return names
+        names
             .map { ReaderFontRef(ReaderFontSource.SYSTEM, it, it) }
             .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
     }
+
+    fun systemFonts(): List<ReaderFontRef> = cachedSystemFonts
 
     /**
      * 从平台字体配置里提取字体族名（纯函数，便于单测）。只关心 family/alias 的 name 属性：

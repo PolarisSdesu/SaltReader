@@ -1,6 +1,7 @@
 package moe.gbxin.saltreader.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -111,8 +112,8 @@ data class AppSettings(
     val libraryMetaFields: Set<LibraryMetaField> = DEFAULT_LIBRARY_META_FIELDS,
 )
 
-class SettingsRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("saltreader_settings", Context.MODE_PRIVATE)
+class SettingsRepository internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(context.getSharedPreferences("saltreader_settings", Context.MODE_PRIVATE))
 
     private val _state = MutableStateFlow(read())
     val state: StateFlow<AppSettings> = _state.asStateFlow()
@@ -139,6 +140,7 @@ class SettingsRepository(context: Context) {
             .coerceIn(READER_LINE_HEIGHT_MIN, READER_LINE_HEIGHT_MAX),
         readerPageMarginDp = prefs.getInt("reader_page_margin", READER_PAGE_MARGIN_DEFAULT)
             .coerceIn(READER_PAGE_MARGIN_MIN, READER_PAGE_MARGIN_MAX),
+        readerImageFullWidth = prefs.getBoolean("reader_image_full_width", true),
         readerFontFamily = prefs.enum("reader_font_family", ReaderFontFamily.HEI),
         readerCustomFont = ReaderFontCodec.decode(prefs.getString("reader_font_custom", null)),
         readerFontHei = ReaderFontCodec.decode(prefs.getString("reader_font_hei", null)),
@@ -172,10 +174,10 @@ class SettingsRepository(context: Context) {
      * Applies [transform] and persists only the keys whose value actually changed.
      * The in-memory [state] always updates immediately so the UI reacts without waiting for disk.
      */
-    fun update(transform: (AppSettings) -> AppSettings) {
+    fun update(transform: (AppSettings) -> AppSettings): Unit = synchronized(this) {
         val old = _state.value
         val next = transform(old).normalized()
-        if (next == old) return
+        if (next == old) return@synchronized
         _state.value = next
 
         prefs.edit {
@@ -276,6 +278,10 @@ private fun AppSettings.normalized(): AppSettings = copy(
     readerFontSizeSp = readerFontSizeSp.coerceIn(READER_FONT_SIZE_MIN_SP, READER_FONT_SIZE_MAX_SP),
     readerLineHeight = readerLineHeight.coerceIn(READER_LINE_HEIGHT_MIN, READER_LINE_HEIGHT_MAX),
     readerPageMarginDp = readerPageMarginDp.coerceIn(READER_PAGE_MARGIN_MIN, READER_PAGE_MARGIN_MAX),
+    readerProgressLabelSizeSp = readerProgressLabelSizeSp
+        .coerceIn(READER_PROGRESS_LABEL_SIZE_MIN_SP, READER_PROGRESS_LABEL_SIZE_MAX_SP),
+    readerPageIndicatorSizeSp = readerPageIndicatorSizeSp
+        .coerceIn(READER_PAGE_INDICATOR_SIZE_MIN_SP, READER_PAGE_INDICATOR_SIZE_MAX_SP),
     libraryMetaTextSizeSp = libraryMetaTextSizeSp.coerceIn(LIBRARY_META_TEXT_MIN_SP, LIBRARY_META_TEXT_MAX_SP),
 )
 

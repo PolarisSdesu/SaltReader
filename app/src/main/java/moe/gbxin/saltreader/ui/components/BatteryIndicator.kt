@@ -32,7 +32,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import moe.gbxin.saltreader.R
+
+@Volatile
+private var lastKnownBatteryStatus = BatteryStatus(0, false)
 
 /** Quiet battery read-out for the lower-left reader corner. */
 @Composable
@@ -42,18 +48,51 @@ internal fun BatteryIndicator(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val filter = remember { IntentFilter(Intent.ACTION_BATTERY_CHANGED) }
-    var status by remember {
-        mutableStateOf(batteryStatus(context.registerReceiver(null, filter)) ?: BatteryStatus(0, false))
-    }
-    DisposableEffect(context, filter) {
+    // 复用进程内上次电量，避免每次显隐工具栏都在组合期同步发 Binder IPC。
+    var status by remember { mutableStateOf(lastKnownBatteryStatus) }
+    DisposableEffect(context, lifecycleOwner, filter) {
+        var registered = false
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                status = batteryStatus(intent) ?: status
+                batteryStatus(intent)?.let { next ->
+                    lastKnownBatteryStatus = next
+                    status = next
+                }
             }
         }
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+        fun register() {
+            if (registered) return
+            val sticky = ContextCompat.registerReceiver(
+                context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            batteryStatus(sticky)?.let { next ->
+                lastKnownBatteryStatus = next
+                status = next
+            }
+            registered = true
+        }
+        fun unregister() {
+            if (!registered) return
+            runCatching { context.unregisterReceiver(receiver) }
+            registered = false
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> register()
+                Lifecycle.Event.ON_STOP -> unregister()
+                else -> Unit
+            }
+        }
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            register()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            unregister()
+        }
     }
 
     // Material Symbols: battery_android_0..6 / battery_android_full / battery_android_bolt。

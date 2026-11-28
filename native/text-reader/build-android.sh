@@ -29,6 +29,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 export CC_x86_64_linux_android="$NDK/bin/x86_64-linux-android26-clang"
 export AR_x86_64_linux_android="$NDK/bin/llvm-ar"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe --remap-path-prefix=$HOME=/build"
 cargo build --release --locked --target aarch64-linux-android --target x86_64-linux-android
 ROOT="$(cd ../.. && pwd)"
 mkdir -p "$ROOT/app/src/main/jniLibs/arm64-v8a" "$ROOT/app/src/main/jniLibs/x86_64"

@@ -100,10 +100,15 @@ pub(crate) fn mono_char_width(ch: char, size_px: f32, mono_adv_em: f32) -> f32 {
     }
 }
 
-/// 直接写入输出缓冲，避免每行一次 String 分配。
-pub(crate) fn write_style(out: &mut String, style: &Style, line_height_factor: f32, gap_em: f32) {
-    let size = (style.size * 10.0).round().clamp(6.0, 40.0) as u32;
-    let line_height = (line_height_factor * 10.0).round().clamp(9.0, 40.0) as u32;
+/// 高精度（0.01 倍率）样式编码，避免 0.1 四舍五入放大行高导致页底吞行。
+pub(crate) fn write_style_precise(
+    out: &mut String,
+    style: &Style,
+    line_height_factor: f32,
+    gap_em: f32,
+) {
+    let size = (style.size * 100.0).round().clamp(60.0, 400.0) as u32;
+    let line_height = (line_height_factor * 100.0).round().clamp(90.0, 400.0) as u32;
     let mut flags = 0u32;
     if style.bold {
         flags |= 1;
@@ -114,12 +119,12 @@ pub(crate) fn write_style(out: &mut String, style: &Style, line_height_factor: f
     if style.mono {
         flags |= 4;
     }
-    let left_indent = (style.left_indent * 10.0).round().clamp(0.0, 90.0) as u32;
-    let gap = (gap_em * 10.0).round().clamp(0.0, 99.0) as u32;
+    let left_indent = (style.left_indent * 100.0).round().clamp(0.0, 900.0) as u32;
+    let gap = (gap_em * 100.0).round().clamp(0.0, 999.0) as u32;
     use std::fmt::Write as _;
     let _ = write!(
         out,
-        "{:02}{:02}{}{:02}{:02}{:02}",
+        "{:03}{:03}{}{:02}{:03}{:03}",
         size,
         line_height,
         flags,
@@ -263,6 +268,7 @@ pub(crate) fn image_box_height(width: f32, page_height: f32, aspect: f32, max_he
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn layout_blocks(
     blocks: &[Block],
     chapter_starts: &[usize],
@@ -277,10 +283,45 @@ pub(crate) fn layout_blocks(
     image_max_height_ratio: f32,
     mono_adv_em: f32,
 ) -> Vec<Vec<RenderLine>> {
+    layout_blocks_with_chapters(
+        blocks,
+        chapter_starts,
+        width,
+        height,
+        font_size,
+        line_height_base,
+        advances,
+        image_aspects,
+        image_widths,
+        image_base_width,
+        image_max_height_ratio,
+        mono_adv_em,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_blocks_with_chapters(
+    blocks: &[Block],
+    chapter_starts: &[usize],
+    width: f32,
+    height: f32,
+    font_size: f32,
+    line_height_base: f32,
+    advances: &HashMap<u32, f32>,
+    image_aspects: &[f32],
+    image_widths: &[f32],
+    image_base_width: f32,
+    image_max_height_ratio: f32,
+    mono_adv_em: f32,
+) -> (Vec<Vec<RenderLine>>, Vec<usize>) {
     let widths = WidthTable::from_map(advances);
     let advances = &widths;
     let mut pages: Vec<Vec<RenderLine>> = Vec::new();
     let mut page_lines: Vec<RenderLine> = Vec::new();
+    let mut chapter_start_pages: Vec<usize> = Vec::with_capacity(chapter_starts.len() + 1);
+    chapter_start_pages.push(0);
+    let mut next_chapter_cursor = 0usize;
     let mut y = 0.0f32;
     let mut pending_after = 0.0f32;
 
@@ -294,7 +335,9 @@ pub(crate) fn layout_blocks(
         // 与 WebView 阅读器一致：每个章节都从新的一页开始。唯一的例外是上一页只有插图——
         // WebView 里插图章的图片会与后一章的标题/正文排在同一页，若在这里强制换页，
         // 头图会独占一页、正文从下一页才开始，页尾留下大片空白。
-        if chapter_starts.binary_search(&block_index).is_ok() {
+        while next_chapter_cursor < chapter_starts.len()
+            && chapter_starts[next_chapter_cursor] == block_index
+        {
             let previous_has_text = page_lines
                 .iter()
                 .any(|line| line.image.is_none() && !line.text.trim().is_empty());
@@ -303,6 +346,8 @@ pub(crate) fn layout_blocks(
                 y = 0.0;
                 pending_after = 0.0;
             }
+            chapter_start_pages.push(pages.len());
+            next_chapter_cursor += 1;
         }
         if let Some(image_id) = block.image {
             let aspect = image_aspects
@@ -478,8 +523,8 @@ pub(crate) fn layout_blocks(
 
         let bullet_prefix = if style.bullet { "• " } else { "" };
         let graphemes: Vec<(usize, &str)> = block.text.grapheme_indices(true).collect();
-        let break_positions: std::collections::HashSet<usize> =
-            linebreaks(&block.text).map(|(index, _)| index).collect();
+        // linebreaks 按字节下标递增产出，用有序 Vec + 二分查找替代每段建 HashSet。
+        let break_positions: Vec<usize> = linebreaks(&block.text).map(|(index, _)| index).collect();
 
         let mut line = String::new();
         let mut line_width = 0.0f32;
@@ -677,7 +722,9 @@ pub(crate) fn layout_blocks(
                     if *position <= line_start_byte {
                         break;
                     }
-                    if *position <= byte_start.saturating_sub(1) && break_positions.contains(position) {
+                    if *position <= byte_start.saturating_sub(1)
+                        && break_positions.binary_search(position).is_ok()
+                    {
                         break_at = Some(*position);
                         break;
                     }
@@ -688,8 +735,10 @@ pub(crate) fn layout_blocks(
                     .unwrap_or(byte_start)
                     .max(min_break)
                     .min(block.text.len());
-                // 行首禁则：收尾标点不能出现在下一行行首（悬挂到本行）。
-                let mut cursor = graphemes.iter().position(|(position, _)| *position == break_byte);
+                // 行首禁则：收尾标点不能出现在下一行行首（悬挂到本行），二分定位避免 O(L^2)。
+                let mut cursor = graphemes
+                    .binary_search_by_key(&break_byte, |(position, _)| *position)
+                    .ok();
                 while let Some(at) = cursor {
                     let Some((_, grapheme)) = graphemes.get(at) else { break };
                     if !grapheme.chars().all(is_no_line_start) {
@@ -736,10 +785,7 @@ pub(crate) fn layout_blocks(
                     block.preserve,
                     block.preserve || block.keep_blank_lines,
                 );
-                let next_start = graphemes
-                    .iter()
-                    .position(|(position, _)| *position >= break_byte)
-                    .unwrap_or(graphemes.len());
+                let next_start = graphemes.partition_point(|(position, _)| *position < break_byte);
                 index = next_start;
                 let mut skip = index;
                 while skip < graphemes.len() {
@@ -800,7 +846,11 @@ pub(crate) fn layout_blocks(
     if pages.is_empty() {
         pages.push(Vec::new());
     }
-    pages
+    while next_chapter_cursor < chapter_starts.len() {
+        chapter_start_pages.push(pages.len().saturating_sub(1));
+        next_chapter_cursor += 1;
+    }
+    (pages, chapter_start_pages)
 }
 
 #[allow(clippy::too_many_arguments)]

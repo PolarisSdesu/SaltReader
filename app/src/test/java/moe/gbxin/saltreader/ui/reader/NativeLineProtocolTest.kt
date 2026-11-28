@@ -41,4 +41,27 @@ class NativeLineProtocolTest {
         assertEquals(0.8f, line.gapEm)
         assertEquals("", line.text)
     }
+
+    @Test
+    fun decodes_precise_styled_text_line() {
+        // 0.01 precision: size=1.25 (125), line=1.80 (180), flags=4 (mono), align=03, indent=2.00 (200), gap=0.35 (035)
+        val line = decodeNativeLine("\u0006" + "125" + "180" + "4" + "03" + "200" + "035" + "code")
+        assertEquals("code", line.text)
+        assertEquals(1.25f, line.sizeRatio)
+        assertEquals(1.80f, line.lineHeightRatio)
+        assertFalse(line.bold)
+        assertFalse(line.italic)
+        assertTrue(line.mono)
+        assertEquals(3, line.align)
+        assertEquals(0.35f, line.gapEm)
+        assertEquals(2.00f, line.leftIndentEm)
+    }
+
+    @Test
+    fun decodes_precise_block_image_line() {
+        val line = decodeNativeLine("\u0007" + "00012" + "075")
+        assertEquals(12, line.imageId)
+        assertEquals(0.75f, line.gapEm)
+        assertEquals("", line.text)
+    }
 }

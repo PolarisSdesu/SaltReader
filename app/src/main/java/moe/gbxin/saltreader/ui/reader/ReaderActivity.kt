@@ -23,8 +23,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import moe.gbxin.saltreader.SaltReaderApplication
@@ -128,11 +131,14 @@ class ReaderActivity : LocalizedActivity() {
                 var debugSwitchRatio by remember { mutableStateOf<Float?>(null) }
                 // CSV 录制：只在按下「开始录制」时创建文件，离开阅读器自动收尾。
                 val recorder = remember { DebugCsvRecorder(applicationContext) }
+                val debugScope = rememberCoroutineScope()
                 var recording by remember { mutableStateOf(false) }
                 var recordRows by remember { mutableIntStateOf(0) }
                 var recordFileName by remember { mutableStateOf("") }
                 DisposableEffect(Unit) {
-                    onDispose { recorder.stop() }
+                    onDispose {
+                        CoroutineScope(Dispatchers.IO).launch { recorder.stop() }
+                    }
                 }
                 Box(Modifier.fillMaxSize()) {
                     AnimatedVisibility(
@@ -222,16 +228,17 @@ class ReaderActivity : LocalizedActivity() {
                             },
                             onToggleRecording = {
                                 if (recording) {
-                                    recorder.stop()
                                     recording = false
+                                    debugScope.launch(Dispatchers.IO) { recorder.stop() }
                                 } else {
-                                    val started = recorder.start(
-                                        readerViewModel.latestBook()?.title ?: "book",
-                                    )
-                                    if (started != null) {
-                                        recordFileName = started.name
-                                        recordRows = 0
-                                        recording = true
+                                    val title = readerViewModel.latestBook()?.title ?: "book"
+                                    debugScope.launch {
+                                        val started = withContext(Dispatchers.IO) { recorder.start(title) }
+                                        if (started != null) {
+                                            recordFileName = started.name
+                                            recordRows = 0
+                                            recording = true
+                                        }
                                     }
                                 }
                             },

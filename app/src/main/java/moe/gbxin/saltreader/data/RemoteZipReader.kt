@@ -108,6 +108,53 @@ internal class RemoteZipReader internal constructor(
         readEntryView(entry, maxBytes)?.toByteArray()
 
     /**
+     * 仅读取条目前 [prefixBytes] 字节（用于图片宽高探头，避免为 inJustDecodeBounds 解压整张大图）。
+     * STORED 直接按偏移读前一段；DEFLATE 只读取并解压到满足 [prefixBytes] 即停。
+     */
+    fun readEntryPrefix(entry: Entry, prefixBytes: Int): ByteArray? {
+        if (prefixBytes <= 0 || entry.encrypted) return null
+        if (entry.compressedSize < 0L || entry.uncompressedSize < 0L) return null
+        val header = ByteBuffer.allocate(LOCAL_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        readFully(header, entry.localHeaderOffset)
+        if (header.getInt(0) != LOCAL_HEADER_SIG) return null
+        val localNameLength = header.getShort(26).toInt() and 0xFFFF
+        val localExtraLength = header.getShort(28).toInt() and 0xFFFF
+        val dataOffset = entry.localHeaderOffset + LOCAL_HEADER_SIZE + localNameLength + localExtraLength
+        return when (entry.method) {
+            METHOD_STORED -> {
+                val len = min(entry.compressedSize, prefixBytes.toLong()).toInt()
+                if (len <= 0) return null
+                val out = ByteArray(len)
+                readFully(ByteBuffer.wrap(out), dataOffset)
+                out
+            }
+            METHOD_DEFLATE -> {
+                val compLen = min(entry.compressedSize, maxOf(prefixBytes.toLong(), 64L * 1024L)).toInt()
+                if (compLen <= 0) return null
+                val compressed = ByteArray(compLen)
+                readFully(ByteBuffer.wrap(compressed), dataOffset)
+                val inflater = Inflater(true)
+                try {
+                    inflater.setInput(compressed, 0, compLen)
+                    val out = ByteArray(prefixBytes)
+                    var total = 0
+                    while (total < prefixBytes && !inflater.finished()) {
+                        val n = inflater.inflate(out, total, prefixBytes - total)
+                        if (n == 0) break
+                        total += n
+                    }
+                    if (total == 0) null else if (total == out.size) out else out.copyOf(total)
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    runCatching { inflater.end() }
+                }
+            }
+            else -> null
+        }
+    }
+
+    /**
      * 按条目读取并返回字节视图：优先「一次 pread 读完整条记录」，
      * 比原来「头 30B + 数据」两次 pread 少一次系统调用（SAF/FUSE 上收益更明显），
      * STORED 条目还能零拷贝。本地头与中央目录长度不一致等异常包回退到两次 pread。

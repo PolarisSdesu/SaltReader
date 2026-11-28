@@ -219,7 +219,7 @@ class ReaderViewModel(
      * 重新组合；这里只保留真正影响阅读器的字段做去重（标题 / 方向 / 格式 / 文件指纹）。
      */
     private val indexedBook: Flow<ComicBook?> = repo.books
-        .map { books -> books.firstOrNull { it.id == bookId } }
+        .map { repo.bookById(bookId) }
         .distinctUntilChangedBy { book ->
             book?.let {
                 listOf(it.id, it.title, it.kind, it.extension, it.reflowable, it.modifiedAt, it.direction)
@@ -239,7 +239,7 @@ class ReaderViewModel(
                 SharingStarted.WhileSubscribed(5_000),
                 stateFor(
                     repo.ready.value,
-                    repo.books.value.firstOrNull { it.id == bookId },
+                    repo.bookById(bookId),
                     prepareState.value,
                     textState.value,
                 ),
@@ -263,7 +263,7 @@ class ReaderViewModel(
     private fun initialBook(): ComicBook? = when (
         val state = stateFor(
             repo.ready.value,
-            repo.books.value.firstOrNull { it.id == bookId },
+            repo.bookById(bookId),
             prepareState.value,
             textState.value,
         )
@@ -413,13 +413,10 @@ class ReaderViewModel(
      * 仓库里的最新阅读进度。`indexedBook` 为了减少重组刻意忽略 progressOffset，
      * 因此阅读器初始化时需要单独取一次最新值，否则重开书会回到打开时的旧进度。
      */
-    fun latestProgressOffset(): Long {
-        val latest = repo.books.value.firstOrNull { it.id == bookId }
-        return latest?.progressOffset ?: 0L
-    }
+    fun latestProgressOffset(): Long = repo.bookById(bookId)?.progressOffset ?: 0L
 
     /** Repository snapshot with the latest in-memory progress (used by the Live Update). */
-    fun latestBook(): ComicBook? = repo.books.value.firstOrNull { it.id == bookId }
+    fun latestBook(): ComicBook? = repo.bookById(bookId)
 
     fun updateTextProgress(offset: Long) {
         repo.updateTextProgress(bookId, offset)

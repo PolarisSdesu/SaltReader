@@ -61,4 +61,54 @@ class PageNameComparatorTest {
             sorted("1.png", "1.jpg"),
         )
     }
+
+    @Test
+    fun `handles arbitrary-length numbers larger than Long MAX_VALUE`() {
+        val a = "img_999999999999999999999999999998.jpg"
+        val b = "img_999999999999999999999999999999.jpg"
+        val c = "img_1000000000000000000000000000000.jpg"
+        assertEquals(listOf(a, b, c), sorted(c, a, b))
+    }
+
+    @Test
+    fun `satisfies strict weak ordering antisymmetry and transitivity`() {
+        val samples = listOf(
+            "1.jpg",
+            "01.jpg",
+            "001.jpg",
+            "1.JPG",
+            "01.JPG",
+            "2.jpg",
+            "10.jpg",
+            "a/01.jpg",
+            "a/1.jpg",
+            "A/1.jpg",
+            "a/2.jpg",
+            "page_01_02.png",
+            "page_1_2.png",
+            "page_1_10.png",
+        )
+        for (x in samples) {
+            assertEquals(0, PageNameComparator.compare(x, x), "reflexivity failed for $x")
+            for (y in samples) {
+                val xy = PageNameComparator.compare(x, y)
+                val yx = PageNameComparator.compare(y, x)
+                assertEquals(
+                    Integer.signum(xy),
+                    -Integer.signum(yx),
+                    "antisymmetry failed for ($x, $y)",
+                )
+                for (z in samples) {
+                    val yz = PageNameComparator.compare(y, z)
+                    val xz = PageNameComparator.compare(x, z)
+                    if (xy < 0 && yz < 0) {
+                        kotlin.test.assertTrue(xz < 0, "transitivity failed for ($x, $y, $z)")
+                    }
+                    if (xy == 0 && yz == 0) {
+                        assertEquals(0, xz, "equivalence transitivity failed for ($x, $y, $z)")
+                    }
+                }
+            }
+        }
+    }
 }

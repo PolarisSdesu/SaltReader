@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.graphics.graphicsLayer
@@ -856,28 +857,37 @@ private fun ReaderFontSample(
     }
 }
 
+private val fontPreviewCache = LruCache<String, Typeface>(24)
+private val fontPreviewDispatcher = Dispatchers.IO.limitedParallelism(2)
+
 /**
  * 用真实字体渲染样张。系统字体直接 Typeface.create；目录字体通过 SAF 文件描述符
- * 映射（Typeface.Builder），不复制文件、也不阻塞主线程。
+ * 映射（Typeface.Builder），不复制文件、也不阻塞主线程，并做进程内 LRU 缓存与并发限流。
  */
 @Composable
 private fun rememberFontTypeface(ref: ReaderFontRef?): Typeface? {
     val context = LocalContext.current
-    val typeface by produceState<Typeface?>(initialValue = null, ref) {
-        value = if (ref == null) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    when (ref.source) {
-                        ReaderFontSource.SYSTEM -> Typeface.create(ref.key, Typeface.NORMAL)
-                        ReaderFontSource.DOCUMENT -> {
-                            context.contentResolver.openFileDescriptor(ref.key.toUri(), "r")
-                                ?.use { descriptor -> Typeface.Builder(descriptor.fileDescriptor).build() }
-                        }
+    val cached = ref?.let { fontPreviewCache.get(it.id) }
+    val typeface by produceState<Typeface?>(initialValue = cached, ref) {
+        if (ref == null) {
+            value = null
+            return@produceState
+        }
+        val hit = fontPreviewCache.get(ref.id)
+        if (hit != null) {
+            value = hit
+            return@produceState
+        }
+        value = withContext(fontPreviewDispatcher) {
+            runCatching {
+                when (ref.source) {
+                    ReaderFontSource.SYSTEM -> Typeface.create(ref.key, Typeface.NORMAL)
+                    ReaderFontSource.DOCUMENT -> {
+                        context.contentResolver.openFileDescriptor(ref.key.toUri(), "r")
+                            ?.use { descriptor -> Typeface.Builder(descriptor.fileDescriptor).build() }
                     }
-                }.getOrNull()
-            }
+                }
+            }.getOrNull()?.also { loaded -> fontPreviewCache.put(ref.id, loaded) }
         }
     }
     return typeface

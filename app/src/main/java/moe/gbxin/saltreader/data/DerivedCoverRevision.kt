@@ -17,6 +17,14 @@ object DerivedCoverRevision {
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
+    /** Optional in-process callback registered by the UI cover cache to evict stale paths without stat(). */
+    @Volatile
+    var onInvalidatePath: ((String) -> Unit)? = null
+
+    fun invalidatePath(absolutePath: String) {
+        onInvalidatePath?.invoke(absolutePath)
+    }
+
     fun notifyCoverChanged() {
         _revision.value = _revision.value + 1L
     }

@@ -29,8 +29,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import moe.gbxin.saltreader.ui.icons.AutoStories
@@ -56,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -102,6 +106,7 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
     val settings by app.settings.state.collectAsStateWithLifecycle()
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    val textFieldState = rememberTextFieldState()
     LaunchedEffect(Unit) {
         vm.setFilter(LibraryFilter.ALL)
         focusRequester.requestFocus()
@@ -110,8 +115,10 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
         delay(150)
         keyboard?.show()
     }
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }.collect { vm.setQuery(it) }
+    }
     fun close() {
-        vm.setQuery("")
         onBack()
     }
 
@@ -145,28 +152,29 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
         Column(
             Modifier.fillMaxSize().padding(innerPadding),
         ) {
+            val rawQuery = textFieldState.text.toString()
             SearchField(
-                value = state.query,
-                onValueChange = vm::setQuery,
+                state = textFieldState,
                 focusRequester = focusRequester,
-                onClear = { vm.setQuery("") },
+                onClear = { textFieldState.clearText() },
                 onSearch = { keyboard?.hide() },
             )
             FilterRow(
                 filter = state.filter,
                 onFilter = vm::setFilter,
                 resultCount = state.books.size,
-                showCount = state.ready && state.query.isNotBlank(),
+                showCount = state.ready && rawQuery.isNotBlank() && state.filteredQuery.isNotBlank(),
             )
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     !state.ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         SaltLoading(sizeDp = 36)
                     }
-                    state.query.isBlank() -> when {
+                    rawQuery.isBlank() -> when {
                         state.total == 0 -> SearchEmpty(message = stringResource(R.string.search_empty_body))
                         else -> SearchEmpty(message = pluralStringResource(R.plurals.search_hint_body, state.total, state.total))
                     }
+                    state.filteredQuery.isBlank() -> Unit
                     state.books.isEmpty() -> SearchEmpty(message = stringResource(R.string.search_no_results_body))
                     else -> LazyColumn(
                         modifier = Modifier.fillMaxSize(),
@@ -193,8 +201,7 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
 
 @Composable
 private fun SearchField(
-    value: String,
-    onValueChange: (String) -> Unit,
+    state: TextFieldState,
     focusRequester: FocusRequester,
     onClear: () -> Unit,
     onSearch: () -> Unit,
@@ -216,17 +223,16 @@ private fun SearchField(
             )
             Spacer(Modifier.width(12.dp))
             BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
+                state = state,
+                lineLimits = TextFieldLineLimits.SingleLine,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                onKeyboardAction = { onSearch() },
                 modifier = Modifier.weight(1f).focusRequester(focusRequester),
-                decorationBox = { innerTextField ->
+                decorator = { innerTextField ->
                     Box(contentAlignment = Alignment.CenterStart) {
-                        if (value.isEmpty()) {
+                        if (state.text.isEmpty()) {
                             Text(
                                 stringResource(R.string.search_placeholder),
                                 style = MaterialTheme.typography.bodyLarge,
@@ -239,7 +245,7 @@ private fun SearchField(
                     }
                 },
             )
-            AnimatedVisibility(visible = value.isNotEmpty()) {
+            AnimatedVisibility(visible = state.text.isNotEmpty()) {
                 IconButton(onClick = onClear) {
                     Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.search_clear))
                 }
@@ -318,6 +324,7 @@ private fun SearchResultCard(
                 coverFile = coverFile,
                 modifier = Modifier.height(64.dp).aspectRatio(0.68f),
                 radius = 8,
+                targetWidthPx = 240,
             )
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {

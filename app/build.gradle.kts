@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
@@ -124,6 +123,12 @@ android {
         checkReleaseBuilds = !fastRelease
     }
 
+    // Keep only the four app-supported locales so AndroidX/Material3 do not bundle 70+ unused
+    // locale string tables into the APK.
+    androidResources {
+        localeFilters += listOf("en", "zh-rCN", "zh-rTW", "ja")
+    }
+
     // Dynamic per-app locales are applied at runtime; disabling the bundle language split
     // keeps every translation inside the APK (and silences the AppBundleLocaleChanges check).
     bundle {
@@ -137,15 +142,15 @@ android {
             "/META-INF/{AL2.0,LGPL2.1}",
             "/META-INF/LICENSE*",
             "/META-INF/NOTICE*",
+            "DebugProbesKt.bin",
         )
     }
 }
 
-kotlin {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-    }
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_stability.conf"))
 }
+
 
 tasks.register<Exec>("bumpVersion") {
     group = "versioning"
@@ -161,7 +166,6 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui.base)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.preview.tooling)
     implementation(libs.androidx.compose.foundation)
     // Pinned above the BOM on purpose: 1.5.0-beta02 provides the Material 3
     // Expressive APIs (LargeFlexibleTopAppBar, ButtonGroup, wavy progress) used by
@@ -176,8 +180,6 @@ dependencies {
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
-
-    debugImplementation(libs.androidx.compose.ui.tooling)
 
     // Pure-JVM unit tests: serialization round-trip, page-name ordering, model logic.
     testImplementation(libs.junit)

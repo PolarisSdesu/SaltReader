@@ -111,6 +111,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -521,18 +522,25 @@ private fun ReaderContent(
                 .distinctUntilChanged()
                 .collect { index ->
                     vm.updateProgress(index)
-                    // Vertical reading only advances downwards: warm both neighbours so scrolling
-                    // back up does not show a placeholder. Nearest-first for the prefetch job.
-                    vm.prefetchPages(listOf(index - 1, index + 1, index + 2), livePageTarget.value)
+                    if (tallPages) {
+                        // 条漫分块模式不走整页缓存，仅预热后续页尺寸，省去 48-64MB 无效整页解码。
+                        launch {
+                            if (index + 1 < liveCount.value) vm.pageSize(index + 1)
+                            if (index + 2 < liveCount.value) vm.pageSize(index + 2)
+                        }
+                    } else {
+                        vm.prefetchPages(listOf(index, index + 1, index - 1, index + 2), livePageTarget.value)
+                    }
                 }
         } else {
             snapshotFlow { pagerState.settledPage }
                 .distinctUntilChanged()
                 .collect { page ->
                     vm.updateProgress(page)
-                    // Horizontal paging: warm both neighbours, nearest first (±1 before ±2).
+                    // 当前页优先，再按阅读方向预取邻页。
+                    val forward = if (direction == ReadingDirection.RTL) -1 else 1
                     vm.prefetchPages(
-                        listOf(page - 1, page + 1, page - 2, page + 2),
+                        listOf(page, page + forward, page - forward, page + 2 * forward, page - 2 * forward),
                         livePageTarget.value,
                     )
                 }
@@ -616,13 +624,17 @@ private fun ReaderContent(
 
     fun step(delta: Int) = goTo(currentPageIndex() + delta)
 
-    // Decode the target page first, then jump instantly. Otherwise the pager briefly shows a
-    // loading placeholder when a slider tap lands on an uncached page.
+    var jumpJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // Decode the target page first, then jump instantly. Cancel any prior in-flight jump so fast
+    // slider drags never fight over scroll position.
     fun jumpTo(page: Int) {
         val target = page.coerceIn(0, liveCount.value - 1)
         val mode = liveMode.value
-        scope.launch {
-            vm.loadPage(target, pageTarget)
+        jumpJob?.cancel()
+        jumpJob = scope.launch {
+            if (!(mode == ReaderMode.VERTICAL && tallPages)) {
+                vm.loadPage(target, pageTarget)
+            }
             if (mode == ReaderMode.PAGED) pagerState.scrollToPage(target)
             else listState.scrollToItem(target)
         }
@@ -885,7 +897,10 @@ private fun ReaderContent(
                     },
                     onOpenToc = null,
                     onOpenSettings = {
-                        context.startActivity(Intent(context, ReaderSettingsActivity::class.java))
+                        context.startActivity(
+                            Intent(context, ReaderSettingsActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                        )
                     },
                     readerMode = settings.readerMode,
                     onReaderModeToggle = {
@@ -1090,7 +1105,7 @@ private fun VerticalPage(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(pageWidth * ratio)
-                    .graphicsLayer(alpha = appearAlpha),
+                    .graphicsLayer { alpha = appearAlpha },
                 contentScale = ContentScale.FillWidth,
                 colorFilter = colorFilter,
             )
@@ -1122,52 +1137,56 @@ private fun TallVerticalPage(
     val widthPx = with(density) { pageWidth.toPx() }
     val pageHeightPx = widthPx * (pageSize.height.toFloat() / pageSize.width.toFloat())
     val pageHeightDp = with(density) { pageHeightPx.toDp() }
-    var regionPage by remember(index) { mutableStateOf<RegionPage?>(null) }
     var slice by remember(index) { mutableStateOf<RegionSlice?>(null) }
     // Scroll position is only quantised into buckets, so scrolling does not recompose per frame.
     var bucket by remember(index) { mutableIntStateOf(-1) }
 
-    LaunchedEffect(index) { regionPage = vm.openRegionPage(index) }
-    DisposableEffect(index) {
-        onDispose {
-            regionPage?.close()
-            regionPage = null
-        }
-    }
-
-    val rp = regionPage
-    LaunchedEffect(rp, pageHeightPx) {
-        val page = rp ?: return@LaunchedEffect
-        snapshotFlow { bucket }
-            .distinctUntilChanged()
-            .collect { requestedBucket ->
-                if (requestedBucket < 0 || pageHeightPx <= 0f) return@collect
-                // Do not cancel a blocking BitmapRegionDecoder call every time another bucket
-                // arrives. Keep one decode in flight, drop stale results, then decode only the
-                // latest visible bucket; repeated cancellation used to pile up obsolete native
-                // decodes during a fast fling and leave the viewport waiting for the next tile.
-                val decodeBucket = bucket
-                val scale = pageSize.height / pageHeightPx
-                val viewport = viewportHeightPx.toFloat()
-                val viewportImagePx = viewport * scale
-                val bucketTopDisplay = decodeBucket * viewport * 0.75f
-                val marginDisplay = viewport * 0.75f
-                val top = ((bucketTopDisplay - marginDisplay) * scale)
-                    .toInt().coerceIn(0, pageSize.height - 1)
-                val bottom = ((bucketTopDisplay + viewport + marginDisplay) * scale)
-                    .toInt().coerceIn(top + 1, pageSize.height)
-                // 优先保持解码清晰度：区域过高时裁剪缓冲区高度，而不是提高 inSampleSize。
-                val maxPixels = 12L * 1024L * 1024L / 4L
-                val maxChunkHeight = (maxPixels / pageSize.width).toInt()
-                    .coerceAtLeast(viewportImagePx.toInt().coerceAtLeast(1))
-                val chunkBottom = min(bottom, top + maxChunkHeight).coerceAtLeast(top + 1)
-                val rect = Rect(0, top, pageSize.width, chunkBottom)
-                val sample = regionSample(rect.width(), rect.height())
-                val decoded = withContext(Dispatchers.IO) { page.decodeRegion(rect, sample) }
-                if (decoded != null && decodeBucket == bucket) {
-                    slice = RegionSlice(decoded, top / scale, rect.height() / scale)
+    LaunchedEffect(vm, index, pageHeightPx) {
+        if (pageHeightPx <= 0f) return@LaunchedEffect
+        var page: RegionPage? = null
+        try {
+            page = vm.openRegionPage(index) ?: return@LaunchedEffect
+            var decodedBucket = -1
+            snapshotFlow { bucket }
+                .distinctUntilChanged()
+                .collect { requestedBucket ->
+                    if (requestedBucket < 0) return@collect
+                    // Keep one decode in flight, then loop to catch up if bucket changed while
+                    // decoding (including bouncing back to an earlier bucket).
+                    while (true) {
+                        val decodeBucket = bucket
+                        if (decodeBucket < 0 || decodeBucket == decodedBucket) break
+                        val scale = pageSize.height / pageHeightPx
+                        val viewport = viewportHeightPx.toFloat()
+                        val viewportImagePx = viewport * scale
+                        val bucketTopDisplay = decodeBucket * viewport * 0.75f
+                        val marginDisplay = viewport * 0.75f
+                        val top = ((bucketTopDisplay - marginDisplay) * scale)
+                            .toInt().coerceIn(0, pageSize.height - 1)
+                        val bottom = ((bucketTopDisplay + viewport + marginDisplay) * scale)
+                            .toInt().coerceIn(top + 1, pageSize.height)
+                        // 源图宽度达到视口 2 倍及以上时采用 minSample=2，防止高宽条漫切片被裁短留白。
+                        val minSample = if (widthPx > 0f && pageSize.width >= widthPx * 2f) 2 else 1
+                        val maxPixels = 12L * 1024L * 1024L / 4L * minSample * minSample
+                        val maxChunkHeight = (maxPixels / pageSize.width).toInt()
+                            .coerceAtLeast(viewportImagePx.toInt().coerceAtLeast(1))
+                        val chunkBottom = min(bottom, top + maxChunkHeight).coerceAtLeast(top + 1)
+                        val rect = Rect(0, top, pageSize.width, chunkBottom)
+                        val sample = regionSample(rect.width(), rect.height(), minSample)
+                        val decoded = withContext(Dispatchers.IO) { page.decodeRegion(rect, sample) }
+                        if (decoded == null) break
+                        if (decodeBucket == bucket) {
+                            slice = RegionSlice(decoded, top / scale, rect.height() / scale)
+                            decodedBucket = decodeBucket
+                            break
+                        }
+                    }
                 }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                page?.close()
             }
+        }
     }
 
     Box(
@@ -1204,8 +1223,8 @@ private fun TallVerticalPage(
 }
 
 /** 单块区域解码的采样：保证区域位图不超过约 12MB，同时尽量保持清晰。 */
-private fun regionSample(width: Int, height: Int): Int {
-    var sample = 1
+private fun regionSample(width: Int, height: Int, minSample: Int = 1): Int {
+    var sample = minSample.coerceAtLeast(1)
     while (sample < 8) {
         val pixels = (width.toLong() / sample) * (height.toLong() / sample)
         if (pixels * 4L <= 12L * 1024L * 1024L) break
@@ -1325,13 +1344,13 @@ private fun ZoomablePage(
         Image(
             bitmap = image,
             contentDescription = stringResource(R.string.reader_page_number, index + 1),
-            modifier = Modifier.fillMaxSize().graphicsLayer(
-                alpha = appearAlpha,
-                scaleX = scale,
-                scaleY = scale,
-                translationX = offset.x,
-                translationY = offset.y,
-            ),
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                alpha = appearAlpha
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+            },
             contentScale = ContentScale.Fit,
             colorFilter = colorFilter,
         )

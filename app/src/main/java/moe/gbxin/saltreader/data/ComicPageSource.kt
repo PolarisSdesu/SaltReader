@@ -12,6 +12,7 @@ import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.os.ParcelFileDescriptor
 import android.util.Size
 import androidx.exifinterface.media.ExifInterface
@@ -189,30 +190,41 @@ private class RemoteZipArchivePageSource(
         list
     }
 
-    private fun readPageBytes(index: Int): PageBytes? {
+    private fun readPageBytes(index: Int, cacheForRegion: Boolean = false): PageBytes? {
         lastPageBytes?.let { (cachedIndex, cached) -> if (cachedIndex == index) return cached }
         val list = ensureParsed() ?: return null
         val opened = reader ?: return null
         val entry = list.getOrNull(index) ?: return null
         val view = runCatching { opened.readEntryView(entry, PageIndexing.MAX_PAGE_BYTES) }.getOrNull() ?: return null
         val page = PageBytes(view.bytes, view.offset, view.length)
-        lastPageBytes = index to page
+        if (cacheForRegion) lastPageBytes = index to page
         return page
     }
 
     override fun loadBlocking(index: Int, targetWidth: Int): Bitmap? {
-        val page = readPageBytes(index) ?: return null
+        val page = readPageBytes(index, cacheForRegion = false) ?: return null
         return decodePage(page.bytes, targetWidth, page.offset, page.length)
     }
 
-    override fun pageSizeBlocking(index: Int): Size? = readPageBytes(index)?.let(::pageBytesSize)
+    override fun pageSizeBlocking(index: Int): Size? {
+        val list = ensureParsed() ?: return null
+        val opened = reader ?: return null
+        val entry = list.getOrNull(index) ?: return null
+        // 优先仅解压前 64KB 探头读图片尺寸，失败再回退整页。
+        val prefix = runCatching { opened.readEntryPrefix(entry, 64 * 1024) }.getOrNull()
+        if (prefix != null) {
+            pageBytesSize(PageBytes(prefix, 0, prefix.size))?.let { return it }
+        }
+        return readPageBytes(index, cacheForRegion = false)?.let(::pageBytesSize)
+    }
 
     override fun openRegionPageBlocking(index: Int): RegionPage? =
-        readPageBytes(index)?.let(::pageBytesOpenRegion)
+        readPageBytes(index, cacheForRegion = true)?.let(::pageBytesOpenRegion)
 
     override fun close() {
         synchronized(lock) {
             closed = true
+            lastPageBytes = null
             runCatching { reader?.close() }
             reader = null
             pages = null
@@ -315,30 +327,40 @@ private class EpubImagePageSource(
         else epubMapJson.decodeFromString<EpubPageMap>(file.readText(Charsets.UTF_8)).pages
     }.getOrNull()
 
-    private fun readPageBytes(index: Int): PageBytes? {
+    private fun readPageBytes(index: Int, cacheForRegion: Boolean = false): PageBytes? {
         lastPageBytes?.let { (cachedIndex, cached) -> if (cachedIndex == index) return cached }
         val mapping = ensureParsed() ?: return null
         val opened = reader ?: return null
         val entry = mapping.getOrNull(index) ?: return null
         val view = runCatching { opened.readEntryView(entry, PageIndexing.MAX_PAGE_BYTES) }.getOrNull() ?: return null
         val page = PageBytes(view.bytes, view.offset, view.length)
-        lastPageBytes = index to page
+        if (cacheForRegion) lastPageBytes = index to page
         return page
     }
 
     override fun loadBlocking(index: Int, targetWidth: Int): Bitmap? {
-        val page = readPageBytes(index) ?: return null
+        val page = readPageBytes(index, cacheForRegion = false) ?: return null
         return decodePage(page.bytes, targetWidth, page.offset, page.length)
     }
 
-    override fun pageSizeBlocking(index: Int): Size? = readPageBytes(index)?.let(::pageBytesSize)
+    override fun pageSizeBlocking(index: Int): Size? {
+        val mapping = ensureParsed() ?: return null
+        val opened = reader ?: return null
+        val entry = mapping.getOrNull(index) ?: return null
+        val prefix = runCatching { opened.readEntryPrefix(entry, 64 * 1024) }.getOrNull()
+        if (prefix != null) {
+            pageBytesSize(PageBytes(prefix, 0, prefix.size))?.let { return it }
+        }
+        return readPageBytes(index, cacheForRegion = false)?.let(::pageBytesSize)
+    }
 
     override fun openRegionPageBlocking(index: Int): RegionPage? =
-        readPageBytes(index)?.let(::pageBytesOpenRegion)
+        readPageBytes(index, cacheForRegion = true)?.let(::pageBytesOpenRegion)
 
     override fun close() {
         synchronized(lock) {
             closed = true
+            lastPageBytes = null
             runCatching { reader?.close() }
             reader = null
             pages = null
@@ -361,9 +383,17 @@ private class SafFolderPageSource(
         if (closed) return null
         pages?.let { return it }
         val tree = runCatching { SafTree(context, book.treeUri.toUri()) }.getOrNull() ?: return null
-        val folder = tree.find(book.documentPath) ?: return null
-        if (!folder.isDirectory) return null
-        val children = tree.children(folder.documentId, folder.documentPath) ?: return null
+        // 优先直接用索引阶段保存的 documentUri 查子文件，省去逐层 SAF Binder IPC。
+        val directDocId = book.documentUri?.let { raw ->
+            runCatching { DocumentsContract.getDocumentId(raw.toUri()) }.getOrNull()
+        }
+        val children = directDocId?.let { tree.children(it, book.documentPath) }
+            ?: run {
+                val folder = tree.find(book.documentPath) ?: return null
+                if (!folder.isDirectory) return null
+                tree.children(folder.documentId, folder.documentPath)
+            }
+            ?: return null
         val list = children
             .filter { !it.isDirectory && PageIndexing.isComicImageName(it.name) }
             .sortedWith(compareBy(PageNameComparator) { it.name })
@@ -373,11 +403,11 @@ private class SafFolderPageSource(
     }
 
     override fun loadBlocking(index: Int, targetWidth: Int): Bitmap? {
-        val page = readPageBytes(index) ?: return null
+        val page = readPageBytes(index, cacheForRegion = false) ?: return null
         return decodePage(page.bytes, targetWidth, page.offset, page.length)
     }
 
-    private fun readPageBytes(index: Int): PageBytes? {
+    private fun readPageBytes(index: Int, cacheForRegion: Boolean = false): PageBytes? {
         lastPageBytes?.let { (cachedIndex, cached) -> if (cachedIndex == index) return cached }
         val list = ensurePages() ?: return null
         val uri = list.getOrNull(index) ?: return null
@@ -385,18 +415,29 @@ private class SafFolderPageSource(
             context.contentResolver.openInputStream(uri)?.use { readBounded(it) }
         }.getOrNull() ?: return null
         val page = PageBytes(bytes, 0, bytes.size)
-        lastPageBytes = index to page
+        if (cacheForRegion) lastPageBytes = index to page
         return page
     }
 
-    override fun pageSizeBlocking(index: Int): Size? = readPageBytes(index)?.let(::pageBytesSize)
+    override fun pageSizeBlocking(index: Int): Size? {
+        val list = ensurePages() ?: return null
+        val uri = list.getOrNull(index) ?: return null
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeStream(input, null, options)
+                if (options.outWidth > 0 && options.outHeight > 0) Size(options.outWidth, options.outHeight) else null
+            }
+        }.getOrNull()
+    }
 
     override fun openRegionPageBlocking(index: Int): RegionPage? =
-        readPageBytes(index)?.let(::pageBytesOpenRegion)
+        readPageBytes(index, cacheForRegion = true)?.let(::pageBytesOpenRegion)
 
     override fun close() {
         synchronized(lock) {
             closed = true
+            lastPageBytes = null
             pages = null
         }
     }
@@ -407,14 +448,20 @@ private class SafPdfPageSource(
     private val book: ComicBook,
     private val context: Context,
 ) : LazyPageSource(book.pageCount) {
-    private val lock = Any()
+    /** 状态锁：只保护 closed / activeRenders / 句柄字段，不持有任何阻塞渲染。 */
+    private val stateLock = Any()
+    /** 渲染锁：PdfRenderer 同一时刻只允许一个打开的 Page，仅在 IO 线程获取。 */
+    private val renderLock = Any()
     private var renderer: PdfRenderer? = null
     private var descriptor: ParcelFileDescriptor? = null
     private var closed = false
+    private var activeRenders = 0
 
-    private fun ensureOpen(): PdfRenderer? = synchronized(lock) {
-        if (closed) return null
-        renderer?.let { return it }
+    private fun ensureOpenLocked(): PdfRenderer? {
+        synchronized(stateLock) {
+            if (closed) return null
+            renderer?.let { return it }
+        }
         val fd = withBookDocumentUri(context, book) { uri ->
             runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
         } ?: return null
@@ -424,28 +471,65 @@ private class SafPdfPageSource(
             runCatching { fd.close() }
             return null
         }
-        descriptor = fd
-        renderer = pdf
-        pdf
+        val rejected = synchronized(stateLock) {
+            if (closed) {
+                true
+            } else {
+                descriptor = fd
+                renderer = pdf
+                false
+            }
+        }
+        if (rejected) {
+            runCatching { pdf.close() }
+            runCatching { fd.close() }
+            return null
+        }
+        return pdf
     }
 
     override fun loadBlocking(index: Int, targetWidth: Int): Bitmap? {
-        val pdf = ensureOpen() ?: return null
-        // PdfRenderer 同一时刻只允许一个打开的 Page：解码并发上限是 2，这里必须串行化渲染，
-        // 否则预取和可见页会互相打断（表现为某页永久 Failed）。
-        return synchronized(lock) {
-            if (closed) null else renderPdfPage(pdf, index, targetWidth)
+        synchronized(stateLock) {
+            if (closed) return null
+            activeRenders++
+        }
+        return try {
+            synchronized(renderLock) {
+                val pdf = ensureOpenLocked() ?: return null
+                renderPdfPage(pdf, index, targetWidth)
+            }
+        } finally {
+            var toCloseRenderer: PdfRenderer? = null
+            var toCloseFd: ParcelFileDescriptor? = null
+            synchronized(stateLock) {
+                activeRenders--
+                if (closed && activeRenders == 0) {
+                    toCloseRenderer = renderer
+                    toCloseFd = descriptor
+                    renderer = null
+                    descriptor = null
+                }
+            }
+            runCatching { toCloseRenderer?.close() }
+            runCatching { toCloseFd?.close() }
         }
     }
 
     override fun close() {
-        synchronized(lock) {
+        var toCloseRenderer: PdfRenderer? = null
+        var toCloseFd: ParcelFileDescriptor? = null
+        synchronized(stateLock) {
             closed = true
-            runCatching { renderer?.close() }
-            runCatching { descriptor?.close() }
-            renderer = null
-            descriptor = null
+            if (activeRenders == 0) {
+                toCloseRenderer = renderer
+                toCloseFd = descriptor
+                renderer = null
+                descriptor = null
+            }
         }
+        // 正在渲染时由最后一个 IO 线程负责释放，主线程 close() 绝不阻塞在渲染锁上。
+        runCatching { toCloseRenderer?.close() }
+        runCatching { toCloseFd?.close() }
     }
 }
 
@@ -617,7 +701,7 @@ private fun decodeWithBitmapFactory(
 }
 
 /** 渲染 PDF 页：宽高双重 clamp，避免超长页/超大页 OOM。 */
-private fun renderPdfPage(renderer: PdfRenderer, index: Int, targetWidth: Int): Bitmap? {
+internal fun renderPdfPage(renderer: PdfRenderer, index: Int, targetWidth: Int): Bitmap? {
     if (index < 0 || index >= renderer.pageCount) return null
     var opened: PdfRenderer.Page? = null
     return try {
@@ -664,32 +748,49 @@ object PageNameComparator : Comparator<String> {
     override fun compare(a: String, b: String): Int {
         val ai = a.lastIndexOf('/')
         val bi = b.lastIndexOf('/')
-        val ad = if (ai >= 0) a.substring(0, ai) else ""
-        val bd = if (bi >= 0) b.substring(0, bi) else ""
-        if (ad != bd) return ad.compareTo(bd, ignoreCase = true)
-        val an = a.substring(ai + 1)
-        val bn = b.substring(bi + 1)
-        var i = 0
-        var j = 0
-        while (i < an.length && j < bn.length) {
-            val ca = an[i]
-            val cb = bn[j]
+        val adLen = if (ai >= 0) ai else 0
+        val bdLen = if (bi >= 0) bi else 0
+        val minDir = min(adLen, bdLen)
+        for (k in 0 until minDir) {
+            val ca = a[k].lowercaseChar()
+            val cb = b[k].lowercaseChar()
+            if (ca != cb) return ca.compareTo(cb)
+        }
+        if (adLen != bdLen) return adLen.compareTo(bdLen)
+        var i = ai + 1
+        var j = bi + 1
+        val aLen = a.length
+        val bLen = b.length
+        while (i < aLen && j < bLen) {
+            val ca = a[i]
+            val cb = b[j]
             if (ca.isDigit() && cb.isDigit()) {
                 var ni = i
-                while (ni < an.length && an[ni].isDigit()) ni++
+                while (ni < aLen && a[ni].isDigit()) ni++
                 var nj = j
-                while (nj < bn.length && bn[nj].isDigit()) nj++
-                val na = an.substring(i, ni).trimStart('0').ifEmpty { "0" }.toLongOrNull()
-                val nb = bn.substring(j, nj).trimStart('0').ifEmpty { "0" }.toLongOrNull()
-                if (na != null && nb != null && na != nb) return na.compareTo(nb)
+                while (nj < bLen && b[nj].isDigit()) nj++
+                var za = i
+                while (za < ni && a[za] == '0') za++
+                var zb = j
+                while (zb < nj && b[zb] == '0') zb++
+                val la = ni - za
+                val lb = nj - zb
+                if (la != lb) return la.compareTo(lb)
+                for (k in 0 until la) {
+                    val da = a[za + k]
+                    val db = b[zb + k]
+                    if (da != db) return da.compareTo(db)
+                }
                 i = ni
                 j = nj
             } else {
-                if (ca.lowercaseChar() != cb.lowercaseChar()) return ca.lowercaseChar().compareTo(cb.lowercaseChar())
+                val la = ca.lowercaseChar()
+                val lb = cb.lowercaseChar()
+                if (la != lb) return la.compareTo(lb)
                 i++
                 j++
             }
         }
-        return (an.length - i).compareTo(bn.length - j).let { if (it != 0) it else a.compareTo(b) }
+        return (aLen - i).compareTo(bLen - j).let { if (it != 0) it else a.compareTo(b) }
     }
 }

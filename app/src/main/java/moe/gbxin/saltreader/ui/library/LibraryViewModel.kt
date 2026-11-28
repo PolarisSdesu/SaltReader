@@ -34,6 +34,7 @@ data class LibraryUiState(
     val books: List<ComicBook> = emptyList(),
     val total: Int = 0,
     val query: String = "",
+    val filteredQuery: String = "",
     val filter: LibraryFilter = LibraryFilter.ALL,
     val sort: LibrarySort = LibrarySort.RECENT,
 ) {
@@ -115,7 +116,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             if (!matchesFilter(book, f) || !matchesQuery(book, q)) continue
             visible.add(book)
         }
-        LibraryUiState(ready, visible, books.size, q, f, s)
+        LibraryUiState(ready, visible, books.size, q, q, f, s)
     }.combine(sortAscending) { state, ascending ->
         // 升降序统一由 VM 决定；LibraryScreen 不再二次排序。
         val comparator = comparatorFor(state.sort)

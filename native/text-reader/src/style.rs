@@ -34,7 +34,7 @@ impl Default for Style {
 }
 
 /// 极简 CSS：只解析 `sel { decls }`，选择器支持 tag、.class、tag.class。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CssRule {
     pub(crate) tag: Option<String>,
     pub(crate) class_name: Option<String>,

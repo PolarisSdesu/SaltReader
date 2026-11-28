@@ -34,10 +34,18 @@ def load() -> dict[str, str]:
     return data
 
 
+STAGE_COUNTER_KEYS = {
+    "alpha": "versionAlphaNumber",
+    "beta": "versionBetaNumber",
+    "rc": "versionRcNumber",
+}
+
+
 def save(data: dict[str, str]) -> None:
     order = ["versionMajor", "versionMinor", "versionPatch", "versionStage", "versionStageNumber", "versionCode"]
+    extra = [key for key in STAGE_COUNTER_KEYS.values() if key in data]
     lines = ["# Single source of truth for the app version (managed by scripts/bump_version.py)."]
-    lines += [f"{key}={data[key]}" for key in order]
+    lines += [f"{key}={data[key]}" for key in order + extra]
     FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -57,6 +65,12 @@ def bump_code(d: dict[str, str]) -> None:
     d["versionCode"] = str(int(d["versionCode"]) + 1)
 
 
+def sync_current_stage_counter(d: dict[str, str]) -> None:
+    current_key = STAGE_COUNTER_KEYS.get(d.get("versionStage", ""))
+    if current_key and current_key not in d:
+        d[current_key] = d.get("versionStageNumber", "0")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print(__doc__)
@@ -73,14 +87,16 @@ def main(argv: list[str]) -> int:
         return 2
 
     if action in {"alpha", "beta", "rc"}:
-        if d["versionStage"] == action:
-            d["versionStageNumber"] = str(int(d["versionStageNumber"]) + 1)
-        else:
-            d["versionStage"] = action
-            d["versionStageNumber"] = "1"
+        sync_current_stage_counter(d)
+        counter_key = STAGE_COUNTER_KEYS[action]
+        next_num = int(d.get(counter_key, "0")) + 1
+        d["versionStage"] = action
+        d["versionStageNumber"] = str(next_num)
+        d[counter_key] = str(next_num)
         bump_code(d)
     elif action == "release":
         if d["versionStage"] != "stable":
+            sync_current_stage_counter(d)
             d["versionStage"] = "stable"
             d["versionStageNumber"] = "0"
             bump_code(d)
@@ -99,6 +115,9 @@ def main(argv: list[str]) -> int:
             d["versionPatch"] = "0"
         d["versionStage"] = "alpha"
         d["versionStageNumber"] = "1"
+        for key in STAGE_COUNTER_KEYS.values():
+            d.pop(key, None)
+        d[STAGE_COUNTER_KEYS["alpha"]] = "1"
         bump_code(d)
     elif action == "set":
         if len(argv) != 3:
@@ -111,6 +130,8 @@ def main(argv: list[str]) -> int:
         d["versionMajor"], d["versionMinor"], d["versionPatch"] = match.group(1), match.group(2), match.group(3)
         d["versionStage"] = match.group(4) or "stable"
         d["versionStageNumber"] = match.group(5) or "0"
+        if d["versionStage"] in STAGE_COUNTER_KEYS:
+            d[STAGE_COUNTER_KEYS[d["versionStage"]]] = d["versionStageNumber"]
         bump_code(d)
     else:
         print(__doc__)

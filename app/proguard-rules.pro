@@ -16,12 +16,10 @@
 -keep,includedescriptorclasses class moe.gbxin.saltreader.data.**$$serializer { *; }
 
 # --- Vendored mobi parser --------------------------------------------------
-# mobi-api4java is vendored in this repository and no longer depends on Apache
-# Commons: its commons-io/lang3/collections4 calls were replaced with JDK
-# equivalents, so no commons keep/dontwarn rules are needed. EPUB is now read
-# directly by the in-repo RemoteZipReader/EpubIndexer (plain ZIP + Regex, no
-# reflection), so epub4j and its kxml2/xmlpull transitives are gone as well.
--keep class org.rr.mobi4java.** { *; }
+# mobi-api4java is vendored in this repository and does not use class/method
+# reflection (only direct Java calls), so R8 can safely shrink unused writer
+# and metadata classes without a blanket -keep rule. EPUB is read directly by
+# the in-repo RemoteZipReader/EpubIndexer (plain ZIP + Regex, no reflection).
 
 # --- Material icons --------------------------------------------------------
 # androidx.compose.material:material-icons-extended is kept on purpose. The UI

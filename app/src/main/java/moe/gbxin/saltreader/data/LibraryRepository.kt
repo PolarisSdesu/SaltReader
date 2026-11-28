@@ -27,11 +27,16 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import moe.gbxin.saltreader.R
 import org.rr.mobi4java.MobiReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -51,8 +56,8 @@ import kotlin.math.max
 class LibraryRepository(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 状态锁：只保护内存快照的读改写，临界区里不做序列化 / 写盘。 */
-    private val mutex = Mutex()
+    /** 状态锁：只保护内存快照的读改写，临界区里不做序列化 / 写盘，同步方法也可微秒级加锁。 */
+    private val stateLock = Any()
 
     /** 写盘串行化：序列化 + 原子写文件放到状态锁之外，但同一时刻只允许一个写入者。 */
     private val writeMutex = Mutex()
@@ -146,25 +151,30 @@ class LibraryRepository(private val context: Context) {
                 .onFailure { Log.e(TAG, "写入 roots.json 失败", it) }
         }
 
-        val snapshot = mutex.withLock {
+        val snapshot = synchronized(stateLock) {
             publish(sortBooks(merged))
             _books.value
         }
-        if (merged != loaded) persistBooks(snapshot)
-
-        // 权限失效的条目不留在书架上，其派生数据也一并清掉。
-        dropped.forEach { removeDerivedFiles(it) }
-        // 封面是派生数据且绝大多数已经存在：并发补齐，避免串行打开文档拖慢启动。
-        ensureCovers(kept)
-        // 旧版本拍平转换留下的缓存目录不再使用。
-        obsoleteCacheDirs.forEach { dir -> if (dir.exists()) runCatching { dir.deleteRecursively() } }
+        // 书库快照就绪后立刻放行首屏，后台异步完成失效条目清理与缺失封面补齐。
         _ready.value = true
+        // 平时阅读只写 progress.json，仅当有权限失效条目被剔除时才重写 books.json。
+        if (dropped.isNotEmpty()) persistBooks(snapshot)
+
+        scope.launch {
+            if (dropped.isNotEmpty()) {
+                dropped.forEach { deleteCoverFile(it) }
+                deleteTextCaches(dropped.map { it.id })
+            }
+            ensureCovers(kept)
+            obsoleteCacheDirs.forEach { dir -> if (dir.exists()) runCatching { dir.deleteRecursively() } }
+        }
         Unit
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun readBooksFromDisk(): List<ComicBook> = runCatching {
         if (!booksFile.exists()) emptyList()
-        else json.decodeFromString<List<ComicBook>>(booksFile.readText(Charsets.UTF_8))
+        else BufferedInputStream(FileInputStream(booksFile)).use { json.decodeFromStream<List<ComicBook>>(it) }
     }.getOrElse { error ->
         // 不做迁移：解析失败直接重置索引，保留一份 corrupt 备份便于排查。
         Log.e(TAG, "books.json 解析失败，重置书库索引", error)
@@ -367,6 +377,7 @@ class LibraryRepository(private val context: Context) {
         }
         val scanned = ArrayList<ComicBook>(books.size)
         books.filterNotNullTo(scanned)
+        if (scanned.isNotEmpty()) DerivedCoverRevision.notifyCoverChanged()
         onProgress(progress.endInclusive, context.getString(R.string.data_progress_done))
         return TreeScanResult(treeUri, scanned, failures, true)
     }
@@ -460,9 +471,9 @@ class LibraryRepository(private val context: Context) {
         }
 
         val id = old?.id ?: stableBookId(treeUri, candidate.documentPath)
-        // 文件变了：旧封面/文字缓存已失效，先删掉。
-        if (textCandidate && old != null) {
-            coverFile(old).delete()
+        // 文件指纹已变（不限于文字书）：旧封面/缓存一律失效，确保新封面能写盘。
+        if (old != null) {
+            deleteCoverFile(old)
             deleteTextCache(id)
         }
         val indexed = try {
@@ -517,12 +528,12 @@ class LibraryRepository(private val context: Context) {
             progressOffset = progressOffset,
             charCount = indexed.charCount,
         )
-        // 文字书没有固定页封面：EPUB 的封面图在索引阶段从 OPF 提取；MOBI 的封面在章节解析时提取。
+        // 批量扫描期间延迟通知 UI 刷新封面，扫描结束合并通知一次，避免导入重组风暴。
         if (!coverFile(book).exists()) {
             if (indexed.cover != null) {
-                writeCover(book, indexed.cover)
+                writeCover(book, indexed.cover, notify = false)
             } else if (!indexed.reflowable) {
-                writeCover(book)
+                writeCover(book, notify = false)
             }
         } else {
             indexed.cover?.recycle()
@@ -540,8 +551,10 @@ class LibraryRepository(private val context: Context) {
     private fun indexPages(candidate: ScanCandidate, bookId: String): IndexedPages = when (candidate.kind) {
         BookKind.FOLDER ->
             IndexedPages(candidate.imageCount, candidate.coverUri?.let(::readDocumentBitmap))
-        BookKind.PDF ->
-            IndexedPages(PageIndexing.pdfPageCount(context.contentResolver, candidate.uri), null)
+        BookKind.PDF -> {
+            val (count, cover) = PageIndexing.pdfIndex(context.contentResolver, candidate.uri, COVER_WIDTH)
+            IndexedPages(count, cover)
+        }
         BookKind.TEXT ->
             mobileTextIndex(candidate.sizeBytes)
         BookKind.ARCHIVE -> {
@@ -664,12 +677,19 @@ class LibraryRepository(private val context: Context) {
     private suspend fun mergeTreeResults(results: List<TreeScanResult>): Boolean {
         if (results.isEmpty()) return true
         val treeUris = results.mapTo(HashSet()) { it.treeUri }
-        val next = mutex.withLock {
-            val survivors = _books.value.filterNot { it.treeUri in treeUris }
+        val (vanished, next) = synchronized(stateLock) {
             val scanned = results.flatMap { it.scanned }
                 .map { book -> progressEntries[book.id]?.applyTo(book) ?: book }
+            val scannedIds = scanned.mapTo(HashSet()) { it.id }
+            val gone = _books.value.filter { it.treeUri in treeUris && it.id !in scannedIds }
+            gone.forEach { dropProgressEntry(it.id) }
+            val survivors = _books.value.filterNot { it.treeUri in treeUris }
             publish(sortBooks(survivors + scanned))
-            _books.value
+            gone to _books.value
+        }
+        if (vanished.isNotEmpty()) {
+            vanished.forEach { deleteCoverFile(it) }
+            deleteTextCaches(vanished.map { it.id })
         }
         return persistBooks(next)
     }
@@ -680,15 +700,24 @@ class LibraryRepository(private val context: Context) {
 
     fun roots(): List<LibraryRoot> = rootsStore.all()
 
+    /** O(1) 按 id 查找当前内存快照中的书籍，避免阅读器翻页时线性扫描整库。 */
+    fun bookById(bookId: String): ComicBook? = synchronized(stateLock) {
+        val index = indexOfBook(bookId)
+        if (index >= 0) _books.value[index] else null
+    }
+
     suspend fun removeRoot(treeUri: String) = withContext(Dispatchers.IO) {
-        val (removed, next) = mutex.withLock {
+        val (removed, next) = synchronized(stateLock) {
             val affected = _books.value.filter { it.treeUri == treeUri }
             publish(_books.value.filterNot { it.treeUri == treeUri })
             affected.forEach { dropProgressEntry(it.id) }
             affected to _books.value
         }
         persistBooks(next)
-        if (removed.isNotEmpty()) deleteTextCaches(removed.map { it.id })
+        if (removed.isNotEmpty()) {
+            removed.forEach { deleteCoverFile(it) }
+            deleteTextCaches(removed.map { it.id })
+        }
         runCatching { rootsStore.remove(treeUri) }
             .onFailure { Log.e(TAG, "写入 roots.json 失败", it) }
         runCatching { treeUri.toUri() }.getOrNull()?.let { uri ->
@@ -704,7 +733,7 @@ class LibraryRepository(private val context: Context) {
 
     /** 只删除索引、封面与文本缓存；SAF 引用的用户文件绝不触碰。 */
     suspend fun delete(book: ComicBook) = withContext(Dispatchers.IO) {
-        val next = mutex.withLock {
+        val next = synchronized(stateLock) {
             publish(_books.value.filterNot { it.id == book.id })
             dropProgressEntry(book.id)
             _books.value
@@ -717,7 +746,7 @@ class LibraryRepository(private val context: Context) {
     suspend fun rename(book: ComicBook, title: String): Boolean = withContext(Dispatchers.IO) {
         val clean = title.trim().take(120)
         if (clean.isBlank()) return@withContext false
-        val next = mutex.withLock {
+        val next = synchronized(stateLock) {
             publish(_books.value.map { if (it.id == book.id) it.copy(title = clean) else it })
             _books.value
         }
@@ -725,7 +754,7 @@ class LibraryRepository(private val context: Context) {
     }
 
     suspend fun setFinished(book: ComicBook, finished: Boolean): Boolean = withContext(Dispatchers.IO) {
-        val next = mutex.withLock {
+        val next = synchronized(stateLock) {
             val now = System.currentTimeMillis()
             publish(
                 _books.value.map {
@@ -747,7 +776,7 @@ class LibraryRepository(private val context: Context) {
     }
 
     suspend fun setDirection(bookId: String, direction: ReadingDirection?) = withContext(Dispatchers.IO) {
-        val next = mutex.withLock {
+        val next = synchronized(stateLock) {
             publish(_books.value.map { if (it.id == bookId) it.copy(direction = direction) else it })
             _books.value
         }
@@ -760,45 +789,54 @@ class LibraryRepository(private val context: Context) {
      * 不再触发 books.json 的整库重写。
      */
     fun updateProgress(bookId: String, page: Int) {
-        val index = indexOfBook(bookId)
-        if (index < 0) return
-        val books = _books.value
-        val current = books[index]
-        val safePage = page.coerceIn(0, max(0, current.pageCount - 1))
-        // 停在同一页时不刷新 lastReadAt：否则已读完的书每次退出阅读器都会触发一次写盘。
-        if (current.currentPage == safePage) return
-        val updated = current.copy(
-            currentPage = safePage,
-            lastReadAt = System.currentTimeMillis(),
-            finished = current.pageCount > 0 && safePage >= current.pageCount - 1,
-        )
-        publish(books.toMutableList().also { it[index] = updated }, rebuildIndex = false)
+        val updated = synchronized(stateLock) {
+            val index = indexOfBook(bookId)
+            if (index < 0) return
+            val books = _books.value
+            val current = books[index]
+            val safePage = page.coerceIn(0, max(0, current.pageCount - 1))
+            // 停在同一页时不刷新 lastReadAt：否则已读完的书每次退出阅读器都会触发一次写盘。
+            if (current.currentPage == safePage) return
+            val next = current.copy(
+                currentPage = safePage,
+                lastReadAt = System.currentTimeMillis(),
+                finished = current.pageCount > 0 && safePage >= current.pageCount - 1,
+            )
+            publish(books.toMutableList().also { it[index] = next }, rebuildIndex = false)
+            next
+        }
         refreshProgressEntry(updated)
     }
 
     /** 打开书时只更新「最近阅读时间」，同样走进度文件而不是整库写盘。 */
     fun markOpened(bookId: String) {
-        val index = indexOfBook(bookId)
-        if (index < 0) return
-        val books = _books.value
-        val updated = books[index].copy(lastReadAt = System.currentTimeMillis())
-        publish(books.toMutableList().also { it[index] = updated }, rebuildIndex = false)
+        val updated = synchronized(stateLock) {
+            val index = indexOfBook(bookId)
+            if (index < 0) return
+            val books = _books.value
+            val next = books[index].copy(lastReadAt = System.currentTimeMillis())
+            publish(books.toMutableList().also { it[index] = next }, rebuildIndex = false)
+            next
+        }
         refreshProgressEntry(updated)
     }
 
     /** 阅读器 prepare() 拿到真实页数后回填（结构变化，仍然写 books.json）。 */
     fun updatePageCount(bookId: String, pageCount: Int) {
         if (pageCount <= 0) return
-        val index = indexOfBook(bookId)
-        if (index < 0) return
-        val books = _books.value
-        val current = books[index]
-        if (current.pageCount == pageCount) return
-        val updated = current.copy(
-            pageCount = pageCount,
-            currentPage = current.currentPage.coerceIn(0, max(0, pageCount - 1)),
-        )
-        publish(books.toMutableList().also { it[index] = updated })
+        val updated = synchronized(stateLock) {
+            val index = indexOfBook(bookId)
+            if (index < 0) return
+            val books = _books.value
+            val current = books[index]
+            if (current.pageCount == pageCount) return
+            val next = current.copy(
+                pageCount = pageCount,
+                currentPage = current.currentPage.coerceIn(0, max(0, pageCount - 1)),
+            )
+            publish(books.toMutableList().also { it[index] = next }, rebuildIndex = false)
+            next
+        }
         refreshProgressEntry(updated)
         schedulePersist()
     }
@@ -809,23 +847,26 @@ class LibraryRepository(private val context: Context) {
      */
     fun updateTextStats(bookId: String, charCount: Long) {
         if (charCount <= 0L) return
-        val index = indexOfBook(bookId)
-        if (index < 0) return
-        val books = _books.value
-        val current = books[index]
-        if (!current.reflowable || current.charCount == charCount) return
-        val pageCount = EpubSpineClassifier.estimatePageCount(charCount)
-        val offset = current.progressOffset.coerceIn(0L, charCount)
-        val page = ((offset.toDouble() / charCount) * pageCount)
-            .toInt()
-            .coerceIn(0, max(0, pageCount - 1))
-        val updated = current.copy(
-            charCount = charCount,
-            pageCount = pageCount,
-            progressOffset = offset,
-            currentPage = page,
-        )
-        publish(books.toMutableList().also { it[index] = updated })
+        val updated = synchronized(stateLock) {
+            val index = indexOfBook(bookId)
+            if (index < 0) return
+            val books = _books.value
+            val current = books[index]
+            if (!current.reflowable || current.charCount == charCount) return
+            val pageCount = EpubSpineClassifier.estimatePageCount(charCount)
+            val offset = current.progressOffset.coerceIn(0L, charCount)
+            val page = ((offset.toDouble() / charCount) * pageCount)
+                .toInt()
+                .coerceIn(0, max(0, pageCount - 1))
+            val next = current.copy(
+                charCount = charCount,
+                pageCount = pageCount,
+                progressOffset = offset,
+                currentPage = page,
+            )
+            publish(books.toMutableList().also { it[index] = next }, rebuildIndex = false)
+            next
+        }
         refreshProgressEntry(updated)
         schedulePersist()
     }
@@ -835,24 +876,27 @@ class LibraryRepository(private val context: Context) {
      * offset ≥ charCount * 99% 时置为已读完；写盘走进度文件的独立节流。
      */
     fun updateTextProgress(bookId: String, offset: Long) {
-        val index = indexOfBook(bookId)
-        if (index < 0) return
-        val books = _books.value
-        val current = books[index]
-        if (!current.reflowable || current.charCount <= 0L) return
-        val safeOffset = offset.coerceIn(0L, current.charCount)
-        val finished = current.finished || safeOffset >= (current.charCount * 0.99).toLong()
-        if (current.progressOffset == safeOffset && current.finished == finished) return
-        val page = ((safeOffset.toDouble() / current.charCount) * current.pageCount)
-            .toInt()
-            .coerceIn(0, max(0, current.pageCount - 1))
-        val updated = current.copy(
-            progressOffset = safeOffset,
-            currentPage = page,
-            finished = finished,
-            lastReadAt = System.currentTimeMillis(),
-        )
-        publish(books.toMutableList().also { it[index] = updated }, rebuildIndex = false)
+        val updated = synchronized(stateLock) {
+            val index = indexOfBook(bookId)
+            if (index < 0) return
+            val books = _books.value
+            val current = books[index]
+            if (!current.reflowable || current.charCount <= 0L) return
+            val safeOffset = offset.coerceIn(0L, current.charCount)
+            val finished = current.finished || safeOffset >= (current.charCount * 0.99).toLong()
+            if (current.progressOffset == safeOffset && current.finished == finished) return
+            val page = ((safeOffset.toDouble() / current.charCount) * current.pageCount)
+                .toInt()
+                .coerceIn(0, max(0, current.pageCount - 1))
+            val next = current.copy(
+                progressOffset = safeOffset,
+                currentPage = page,
+                finished = finished,
+                lastReadAt = System.currentTimeMillis(),
+            )
+            publish(books.toMutableList().also { it[index] = next }, rebuildIndex = false)
+            next
+        }
         refreshProgressEntry(updated)
     }
 
@@ -883,17 +927,15 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend fun loadEpubChapters(book: ComicBook): List<EbookChapter> {
-        // 章节清洗（逐章解压 + 十几遍正则 + 图片内联）是打开文字书最贵的一步；
-        // 和 MOBI 一样落盘缓存，命中时直接读 JSON，二次打开几乎零成本。
         val cache = chapterCacheFile(book)
         if (cache.exists() && cache.length() > 0L) {
             val cached = runCatching {
-                json.decodeFromString<List<EbookChapter>>(cache.readText(Charsets.UTF_8))
+                BufferedInputStream(FileInputStream(cache)).use { json.decodeFromStream<List<EbookChapter>>(it) }
             }.getOrNull()
             if (!cached.isNullOrEmpty()) {
                 syncEpubTextStats(book, cached)
-                // 旧版索引只给文字书生成占位封面：命中章节缓存时也补一次（封面已存在则零 I/O）。
                 ensureEpubCover(book)
                 return cached
             }
@@ -901,17 +943,15 @@ class LibraryRepository(private val context: Context) {
         val reader = openBookDocument(context, book) ?: return emptyList()
         val chapters = reader.use { opened ->
             val loaded = EpubIndexer.loadChapters(opened)
-            // 复用刚打开的 reader 补封面：索引阶段已写封面的书不会重复解析 OPF。
             ensureEpubCover(book, opened)
             loaded
         }
         if (chapters.isNotEmpty()) {
             syncEpubTextStats(book, chapters)
             runCatching {
-                val payload = json.encodeToString(chapters).toByteArray(Charsets.UTF_8)
                 textCacheDir.mkdirs()
-                // 派生缓存：不需要 fsync。
-                writeFileAtomically(cache, sync = false) { out -> out.write(payload) }
+                // 流式写派生缓存，消除 ~45MB String+ByteArray 瞬时峰值。
+                writeFileAtomically(cache, sync = false) { out -> json.encodeToStream(chapters, out) }
             }.onFailure { Log.w(TAG, "写入 EPUB 章节缓存失败：${book.title}", it) }
         }
         return chapters
@@ -977,45 +1017,48 @@ class LibraryRepository(private val context: Context) {
     private fun chapterCacheFile(book: ComicBook): File =
         File(textCacheDir, "${book.id}_${book.modifiedAt}_${book.sizeBytes}.chapters.v2.json")
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend fun loadMobiChapters(book: ComicBook): List<EbookChapter> {
-        val cache = textCacheFile(book)
+        val cache = chapterCacheFile(book)
         if (cache.exists() && cache.length() > 0L) {
-            val cached = runCatching { cache.readText(Charsets.UTF_8) }.getOrNull()
-            if (!cached.isNullOrBlank()) {
-                return listOf(EbookChapter(book.title, cached))
+            val cached = runCatching {
+                BufferedInputStream(FileInputStream(cache)).use { json.decodeFromStream<List<EbookChapter>>(it) }
+            }.getOrNull()
+            if (!cached.isNullOrEmpty()) {
+                syncEpubTextStats(book, cached)
+                return cached
             }
         }
-        val temp = try {
-            File.createTempFile("mobi-", ".${book.extension}", context.cacheDir)
-        } catch (e: Exception) {
-            Log.w(TAG, "无法创建 MOBI 解析临时文件：${book.title}", e)
-            return emptyList()
-        }
         return try {
-            if (!copyDocumentToTemp(book, temp)) return emptyList()
-            val document = MobiReader().read(temp)
-            val plainText = document.textContent ?: ""
-            val html = mobiTextToHtml(plainText)
+            val rawBytes = openBookInputStream(context, book)?.use { input ->
+                readBounded(input, MAX_MOBI_BYTES)
+            } ?: return emptyList()
+            val document = MobiReader().read(ByteArrayInputStream(rawBytes))
+            val rawText = document.textContent ?: ""
+            val looksLikeHtml = rawText.contains("<p", ignoreCase = true) ||
+                rawText.contains("<div", ignoreCase = true) ||
+                rawText.contains("<body", ignoreCase = true) ||
+                rawText.contains("<br", ignoreCase = true)
+            val html = if (looksLikeHtml) EpubIndexer.sanitizeMobiHtml(rawText) else mobiTextToHtml(rawText)
             if (!coverFile(book).exists()) {
                 document.cover?.let { coverBytes ->
                     decodePage(coverBytes, COVER_WIDTH)?.let { bitmap -> writeCover(book, bitmap) }
                 }
             }
+            val charCount = EpubTextAnalyzer.visibleTextLength(html).coerceAtLeast(1)
+            val title = document.fullName?.takeIf { it.isNotBlank() } ?: book.title
+            val chapters = listOf(EbookChapter(title, html, charCount = charCount, showHeading = false))
+            syncEpubTextStats(book, chapters)
             textCacheDir.mkdirs()
             runCatching {
-                // 派生缓存：不需要 fsync。
-                writeFileAtomically(cache, sync = false) { out -> out.write(html.toByteArray(Charsets.UTF_8)) }
+                writeFileAtomically(cache, sync = false) { out -> json.encodeToStream(chapters, out) }
             }.onFailure { Log.w(TAG, "写入文字缓存失败：${book.title}", it) }
-            updateTextStats(book.id, plainText.length.toLong().coerceAtLeast(1L))
-            val title = document.fullName?.takeIf { it.isNotBlank() } ?: book.title
-            listOf(EbookChapter(title, html))
+            chapters
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "解析 MOBI 失败：${book.title}", e)
             emptyList()
-        } finally {
-            temp.delete()
         }
     }
 
@@ -1105,7 +1148,7 @@ class LibraryRepository(private val context: Context) {
         for (signal in persistSignal) {
             delay(PERSIST_DEBOUNCE_MS)
             // 快照在锁内取，保证不会把刚合并进来的新数据覆盖成旧值。
-            val snapshot = mutex.withLock { _books.value }
+            val snapshot = synchronized(stateLock) { _books.value }
             persistBooks(snapshot)
         }
     }
@@ -1123,22 +1166,19 @@ class LibraryRepository(private val context: Context) {
     }
 
     /** 立即把未落盘的阅读进度写入 progress.json。 */
+    @OptIn(ExperimentalSerializationApi::class)
     suspend fun flushProgress() = withContext(Dispatchers.IO) {
         if (dirtyProgress.isEmpty()) return@withContext
         val pending = HashSet(dirtyProgress)
         dirtyProgress.removeAll(pending)
         if (progressEntries.isEmpty() && !progressFile.exists()) return@withContext
-        val payload = runCatching {
-            progressJson.encodeToString(ProgressSnapshot(progressEntries.toMap()))
-                .toByteArray(Charsets.UTF_8)
-        }.getOrElse {
-            Log.e(TAG, "序列化阅读进度失败", it)
-            return@withContext
-        }
+        val snapshot = ProgressSnapshot(progressEntries.toMap())
         writeMutex.withLock {
             try {
                 // 进度是可丢失的派生数据：不 fsync，rename 已保证不会读到半成品。
-                writeFileAtomically(progressFile, sync = false) { out -> out.write(payload) }
+                writeFileAtomically(progressFile, sync = false) { out ->
+                    progressJson.encodeToStream(snapshot, out)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "写入 progress.json 失败", e)
                 dirtyProgress.addAll(pending)
@@ -1146,9 +1186,12 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun readProgressFromDisk(): Map<String, ReadingProgress> = runCatching {
         if (!progressFile.exists()) emptyMap()
-        else progressJson.decodeFromString<ProgressSnapshot>(progressFile.readText(Charsets.UTF_8)).entries
+        else BufferedInputStream(FileInputStream(progressFile)).use {
+            progressJson.decodeFromStream<ProgressSnapshot>(it).entries
+        }
     }.getOrElse { error ->
         Log.w(TAG, "progress.json 解析失败，忽略阅读进度", error)
         emptyMap()
@@ -1220,7 +1263,11 @@ class LibraryRepository(private val context: Context) {
 
     /** 封面 + 文字提取缓存 + 字体缓存占用；遍历目录，调用方应在 IO 线程调用。 */
     fun appDataBytes(): Long =
-        dirSize(coversDir) + dirSize(textCacheDir) + dirSize(ReaderFonts.fontCacheDir(context))
+        dirSize(coversDir) + clearableCacheBytes()
+
+    /** 「清除缓存」可释放的字节数（文字提取缓存 + 字体缓存，不含书架封面）。 */
+    fun clearableCacheBytes(): Long =
+        dirSize(textCacheDir) + dirSize(ReaderFonts.fontCacheDir(context))
 
     /** 只清文字提取缓存（保留封面与 books.json），返回释放字节数；旧版拍平缓存目录一并清掉。 */
     suspend fun clearCaches(): Long = withContext(Dispatchers.IO) {
@@ -1258,39 +1305,41 @@ class LibraryRepository(private val context: Context) {
     }
 
     private suspend fun ensureCovers(books: List<ComicBook>) {
-        // 封面绝大多数已经存在（索引阶段就写好了）；缺失时并发补齐，避免串行打开文档拖慢启动。
+        // 封面绝大多数已经存在（索引阶段就写好了）；缺失时并发补齐，结束时合并通知一次。
+        var wroteAny = false
         coroutineScope {
             val limiter = Semaphore(COVER_WORKERS)
-            books.map { book ->
+            val results = books.map { book ->
                 async(Dispatchers.IO) {
                     limiter.withPermit {
                         coroutineContext.ensureActive()
-                        // 文字书没有固定页封面：EPUB 在索引/打开时提取 OPF 封面，MOBI 的封面在
-                        // 章节解析时提取。启动阶段跳过文字书，避免逐本打开 ZIP。
-                        if (book.reflowable) return@withPermit
+                        if (book.reflowable) return@withPermit false
                         val cover = coverFile(book)
-                        // 只补缺失封面，已在的不重复解码。
-                        if (cover.exists() && cover.length() > MIN_COVER_BYTES) return@withPermit
-                        writeCover(book)
+                        if (cover.exists() && cover.length() > MIN_COVER_BYTES) return@withPermit false
+                        writeCover(book, notify = false)
                     }
                 }
             }.awaitAll()
+            wroteAny = results.any { it }
         }
+        if (wroteAny) DerivedCoverRevision.notifyCoverChanged()
     }
 
     /**
      * 写封面：优先复用索引阶段已解码好的 [provided] 位图，否则回退到 pageSource(0,480)。
      * 无论哪条路径，位图都在这里回收。
      */
-    private suspend fun writeCover(book: ComicBook, provided: Bitmap? = null): Boolean {
+    private suspend fun writeCover(book: ComicBook, provided: Bitmap? = null, notify: Boolean = true): Boolean {
         val bitmap = provided ?: generateCover(book) ?: return false
         return try {
             coversDir.mkdirs()
+            val file = coverFile(book)
             // 封面是派生数据：不 fsync，批量导入时省掉每本一次刷盘。
-            writeFileAtomically(coverFile(book), sync = false) { out ->
+            writeFileAtomically(file, sync = false) { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
             }
-            DerivedCoverRevision.notifyCoverChanged()
+            DerivedCoverRevision.invalidatePath(file.absolutePath)
+            if (notify) DerivedCoverRevision.notifyCoverChanged()
             true
         } catch (e: CancellationException) {
             throw e
@@ -1311,8 +1360,15 @@ class LibraryRepository(private val context: Context) {
         null
     }
 
+    private fun deleteCoverFile(book: ComicBook) {
+        val file = coverFile(book)
+        if (file.delete()) {
+            DerivedCoverRevision.invalidatePath(file.absolutePath)
+        }
+    }
+
     private fun removeDerivedFiles(book: ComicBook) {
-        coverFile(book).delete()
+        deleteCoverFile(book)
         deleteTextCache(book.id)
     }
 
@@ -1320,9 +1376,9 @@ class LibraryRepository(private val context: Context) {
     // 持久化辅助
     // -----------------------------------------------------------------------
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun persistBooksLocked(books: List<ComicBook>) {
-        val payload = json.encodeToString(books).toByteArray(Charsets.UTF_8)
-        writeFileAtomically(booksFile) { out -> out.write(payload) }
+        writeFileAtomically(booksFile) { out -> json.encodeToStream(books, out) }
     }
 
     private fun sortBooks(books: List<ComicBook>): List<ComicBook> =
@@ -1365,6 +1421,9 @@ class LibraryRepository(private val context: Context) {
 
         /** 小于该字节数的封面文件视为无效（写入中断/零字节），需要重新生成。 */
         const val MIN_COVER_BYTES = 512L
+
+        /** MOBI/AZW3 直接流式读取的安全上限，避免异常超大文件触发 OOM。 */
+        const val MAX_MOBI_BYTES = 128L * 1024L * 1024L
 
         val BOOK_EXTENSIONS = setOf("cbz", "zip", "pdf", "epub", "mobi", "azw", "azw3")
         val MOBI_EXTENSIONS = setOf("mobi", "azw", "azw3")

@@ -1,8 +1,14 @@
 package moe.gbxin.saltreader.ui.reader
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Debug
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
-import android.view.WindowManager
+import android.view.FrameMetrics
+import android.view.Window
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,7 +41,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -56,9 +61,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 调试浮层的采样数据。
@@ -206,75 +212,119 @@ private val CONTENT_HEIGHT = 250.dp
 /**
  * 帧率 + 内存采样。[enabled] 为 false 时不注册任何回调，正常阅读没有额外开销。
  */
+private tailrec fun Context.findActivityWindow(): Window? = when (this) {
+    is Activity -> window
+    is ContextWrapper -> baseContext.findActivityWindow()
+    else -> null
+}
+
+private data class MemorySnapshot(
+    val usedMb: Float,
+    val maxMb: Float,
+    val nativeMb: Float,
+    val pssMb: Float,
+    val gcCount: Int?,
+    val blockingGcCount: Int?,
+    val gcTimeMs: Int?,
+    val threads: Int,
+)
+
 @Composable
 internal fun rememberReaderDebugStats(enabled: Boolean, refreshRate: Float): ReaderDebugStats {
+    val context = LocalContext.current
     var stats by remember { mutableStateOf(ReaderDebugStats()) }
-    LaunchedEffect(enabled, refreshRate) {
+    LaunchedEffect(enabled, refreshRate, context) {
         if (!enabled) return@LaunchedEffect
         // 超过 1.5 个刷新周期算掉帧（60Hz 上约 25ms），和「慢帧」的直觉一致。
         val jankThresholdMs = 1500f / refreshRate.coerceAtLeast(1f)
-        // 只统计「连续渲染」的帧间隔：面板自己每 500ms 触发的一次重绘间隔是 500ms，
-        // 如果算进去，空闲时会显示 2 FPS。>100ms 的间隔视为空闲，不计入。
+        val metricsLock = Any()
+        val durations = ArrayDeque<Float>()
         val intervals = ArrayDeque<Float>()
         var framesSinceSample = 0
-        var lastFrameNs = 0L
-        launch {
-            while (isActive) {
-                withFrameNanos { now ->
-                    if (lastFrameNs != 0L) {
-                        val ms = (now - lastFrameNs) / 1_000_000f
-                        if (ms > 0f && ms <= 100f) {
-                            intervals.addLast(ms)
-                            if (intervals.size > 120) intervals.removeFirst()
-                            framesSinceSample++
-                        }
-                    }
-                    lastFrameNs = now
+        var lastVsyncNs = 0L
+        val window = context.findActivityWindow()
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+            val totalMs = metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1_000_000f
+            val vsyncNs = metrics.getMetric(FrameMetrics.VSYNC_TIMESTAMP)
+            synchronized(metricsLock) {
+                if (totalMs > 0f && totalMs <= 500f) {
+                    durations.addLast(totalMs)
+                    if (durations.size > 120) durations.removeFirst()
                 }
+                if (vsyncNs > 0L && lastVsyncNs > 0L) {
+                    val dtMs = (vsyncNs - lastVsyncNs) / 1_000_000f
+                    if (dtMs > 0f && dtMs <= 100f) {
+                        intervals.addLast(dtMs)
+                        if (intervals.size > 120) intervals.removeFirst()
+                        framesSinceSample++
+                    }
+                }
+                if (vsyncNs > 0L) lastVsyncNs = vsyncNs
             }
         }
-        val fpsHistory = ArrayDeque<Float>()
-        val heapHistory = ArrayDeque<Float>()
-        while (isActive) {
-            delay(SAMPLE_INTERVAL_MS)
-            // 最近 30 帧（60Hz 上约半秒）足够平滑，又不会把一分钟前的卡顿一直留在数字里。
-            val recent = intervals.toList().takeLast(30)
-            val active = framesSinceSample > 0 && recent.isNotEmpty()
-            val windowFrames = recent.size
-            val jankFrames = recent.count { it > jankThresholdMs }
-            val avgMs = if (active) recent.average().toFloat() else 0f
-            val fps = if (active) 1000f / avgMs else 0f
-            framesSinceSample = 0
-            val runtime = Runtime.getRuntime()
-            val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / MB
-            val maxMb = runtime.maxMemory() / MB
-            val nativeMb = Debug.getNativeHeapAllocatedSize() / MB
-            val info = Debug.MemoryInfo()
-            Debug.getMemoryInfo(info)
-            // 空闲窗口沿用上一次的帧率，曲线保持水平而不是掉到 0。
-            val stableFps = if (active) fps else stats.fps
-            fpsHistory.addLast(stableFps)
-            if (fpsHistory.size > HISTORY) fpsHistory.removeFirst()
-            heapHistory.addLast(usedMb)
-            if (heapHistory.size > HISTORY) heapHistory.removeFirst()
-            stats = ReaderDebugStats(
-                fps = stableFps,
-                frameMs = if (active) avgMs else stats.frameMs,
-                worstFrameMs = if (active) recent.max() else stats.worstFrameMs,
-                javaUsedMb = usedMb,
-                javaMaxMb = maxMb,
-                nativeMb = nativeMb,
-                pssMb = info.totalPss / 1024f,
-                gcCount = Debug.getRuntimeStat("art.gc.gc-count")?.toIntOrNull() ?: stats.gcCount,
-                blockingGcCount = Debug.getRuntimeStat("art.gc.blocking-gc-count")
-                    ?.toIntOrNull() ?: stats.blockingGcCount,
-                gcTimeMs = Debug.getRuntimeStat("art.gc.gc-time")?.toIntOrNull() ?: stats.gcTimeMs,
-                threads = Thread.activeCount(),
-                frames = windowFrames,
-                jankFrames = jankFrames,
-                fpsHistory = fpsHistory.toList(),
-                heapHistory = heapHistory.toList(),
-            )
+        window?.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
+        try {
+            val fpsHistory = ArrayDeque<Float>()
+            val heapHistory = ArrayDeque<Float>()
+            while (isActive) {
+                delay(SAMPLE_INTERVAL_MS)
+                val recentDurations: List<Float>
+                val recentIntervals: List<Float>
+                val active: Boolean
+                synchronized(metricsLock) {
+                    recentDurations = durations.toList().takeLast(30)
+                    recentIntervals = intervals.toList().takeLast(30)
+                    active = framesSinceSample > 0 && recentIntervals.isNotEmpty()
+                    framesSinceSample = 0
+                }
+                val windowFrames = recentDurations.size
+                val jankFrames = recentDurations.count { it > jankThresholdMs }
+                val avgFrameMs = if (recentDurations.isNotEmpty()) recentDurations.average().toFloat() else 0f
+                val worstFrameMs = recentDurations.maxOrNull() ?: 0f
+                val fps = if (active) (1000f / recentIntervals.average().toFloat()) else 0f
+                val mem = withContext(Dispatchers.IO) {
+                    val runtime = Runtime.getRuntime()
+                    val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / MB
+                    val maxMb = runtime.maxMemory() / MB
+                    val nativeMb = Debug.getNativeHeapAllocatedSize() / MB
+                    val info = Debug.MemoryInfo()
+                    Debug.getMemoryInfo(info)
+                    MemorySnapshot(
+                        usedMb = usedMb,
+                        maxMb = maxMb,
+                        nativeMb = nativeMb,
+                        pssMb = info.totalPss / 1024f,
+                        gcCount = Debug.getRuntimeStat("art.gc.gc-count")?.toIntOrNull(),
+                        blockingGcCount = Debug.getRuntimeStat("art.gc.blocking-gc-count")?.toIntOrNull(),
+                        gcTimeMs = Debug.getRuntimeStat("art.gc.gc-time")?.toIntOrNull(),
+                        threads = Thread.activeCount(),
+                    )
+                }
+                val stableFps = if (active) fps else stats.fps
+                fpsHistory.addLast(stableFps)
+                if (fpsHistory.size > HISTORY) fpsHistory.removeFirst()
+                heapHistory.addLast(mem.usedMb)
+                if (heapHistory.size > HISTORY) heapHistory.removeFirst()
+                stats = ReaderDebugStats(
+                    fps = stableFps,
+                    frameMs = if (active) avgFrameMs else stats.frameMs,
+                    worstFrameMs = if (active) worstFrameMs else stats.worstFrameMs,
+                    javaUsedMb = mem.usedMb,
+                    javaMaxMb = mem.maxMb,
+                    nativeMb = mem.nativeMb,
+                    pssMb = mem.pssMb,
+                    gcCount = mem.gcCount ?: stats.gcCount,
+                    blockingGcCount = mem.blockingGcCount ?: stats.blockingGcCount,
+                    gcTimeMs = mem.gcTimeMs ?: stats.gcTimeMs,
+                    threads = mem.threads,
+                    frames = windowFrames,
+                    jankFrames = jankFrames,
+                    fpsHistory = fpsHistory.toList(),
+                    heapHistory = heapHistory.toList(),
+                )
+            }
+        } finally {
+            window?.removeOnFrameMetricsAvailableListener(listener)
         }
     }
     return stats

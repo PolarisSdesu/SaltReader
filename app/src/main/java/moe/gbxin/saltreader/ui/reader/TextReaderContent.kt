@@ -438,6 +438,11 @@ internal fun TextReaderContent(
     // main thread so opening / jumping never blocks the UI.
     // 内联图片改为本地 URL 后，WebView 通过 shouldInterceptRequest 按 token 取回字节。
     val inlineImageStore = remember { ConcurrentHashMap<String, InlineImageResource>() }
+    // 会话级降采样缓存：离开阅读器时释放，避免 12MB 进程常驻。
+    val optimizedImageCache = remember(book.id) { InlineImageOptimizedCache() }
+    DisposableEffect(optimizedImageCache) {
+        onDispose { optimizedImageCache.clear() }
+    }
     // 每章 -> 该章内联图片 token，trim 章节时同步释放字节，避免图片书内存只增不减。
     val imageTokensByChapter = remember {
         ConcurrentHashMap<Int, MutableSet<String>>()
@@ -471,6 +476,7 @@ internal fun TextReaderContent(
                     ),
                     inlineImageStore,
                     inlineImageTokens,
+                    optimizedImageCache,
                     inlineImageMaxWidthPx,
                 ) { token -> tokensForChapter.add(token) }
                 if (tokensForChapter.isNotEmpty()) {
@@ -692,6 +698,32 @@ internal fun TextReaderContent(
         return (pagePrefix.getOrElse(chapter) { 0 } + within * pages).roundToInt() + 1
     }
 
+    /** 全书页码（0 起） -> 字符偏移：与 pageForOffset 严格互逆，避免插图章节导致滑块定位漂移。 */
+    fun offsetForPage(pageIndexZeroBased: Int, totalPagesCount: Int): Long {
+        if (pageIndexZeroBased <= 0 || totalChars <= 1L) return 0L
+        if (pageIndexZeroBased >= totalPagesCount - 1) return (totalChars - 1L).coerceAtLeast(0L)
+        var lo = 0
+        var hi = (chapters.size - 1).coerceAtLeast(0)
+        var chapter = 0
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (pagePrefix.getOrElse(mid) { 0 } <= pageIndexZeroBased) {
+                chapter = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        val chapterPageStart = pagePrefix.getOrElse(chapter) { 0 }
+        val pagesInChapter = chapterPages.getOrElse(chapter) { 1 }.coerceAtLeast(1)
+        val within = ((pageIndexZeroBased - chapterPageStart).toDouble() / pagesInChapter.toDouble())
+            .coerceIn(0.0, 1.0)
+        val chapterCharStart = chapterPrefix.getOrElse(chapter) { 0L }
+        val charsInChapter = chapterChars.getOrElse(chapter) { 1L }.coerceAtLeast(1L)
+        return (chapterCharStart + (within * charsInChapter).toLong())
+            .coerceIn(0L, (totalChars - 1L).coerceAtLeast(0L))
+    }
+
     /** 窗口内比例 -> 全书页码（1 起），按页权重而不是字符权重换算。 */
     fun pageForLocalRatio(local: Float): Int {
         val base = pagePrefix.getOrElse(windowStart) { 0 }
@@ -707,12 +739,13 @@ internal fun TextReaderContent(
     }
     var pageBase by remember(book.id) { mutableIntStateOf(initialEstimatedPage - 1) }
 
-    // 调试面板的页码要和底部指示器一致：同一个 pageBase + 窗口内页码，而不是按比例估算。
-    LaunchedEffect(settings.debugMode, pageInfo.page, pageInfo.pages) {
-        if (!settings.debugMode) return@LaunchedEffect
-        val total = liveEstimatedTotalPages.value.coerceAtLeast(1)
-        val page = (pageBase + pageInfo.page + 1).coerceIn(1, total)
-        onDebugProgress?.invoke(liveRatio.value, page, total)
+    // 仅在调试模式下订阅 pageInfo，避免正常阅读时每翻一页触发整个 TextReaderContent 重组。
+    if (settings.debugMode) {
+        LaunchedEffect(pageInfo.page, pageInfo.pages) {
+            val total = liveEstimatedTotalPages.value.coerceAtLeast(1)
+            val page = (pageBase + pageInfo.page + 1).coerceIn(1, total)
+            onDebugProgress?.invoke(liveRatio.value, page, total)
+        }
     }
     var pendingJumpPage by remember { mutableStateOf<Int?>(null) }
     var lastPageWindowStart by remember(book.id) { mutableIntStateOf(-1) }
@@ -822,6 +855,7 @@ internal fun TextReaderContent(
             windowEnd
         }
         lastChapterLoadAt = now
+        val addedTokens = ArrayList<Pair<Int, Set<String>>>()
         val script = withContext(Dispatchers.Default) {
             val appendStartedAt = System.nanoTime()
             // 逐章外部化并记录 token（trim 时按章释放字节）。
@@ -833,10 +867,12 @@ internal fun TextReaderContent(
                     chapterHtml(chapters[chapterIndex], chapterIndex, book.title, chapters.size == 1),
                     inlineImageStore,
                     inlineImageTokens,
+                    optimizedImageCache,
                     inlineImageMaxWidthPx,
                 ) { token -> tokensForChapter.add(token) }
                 if (tokensForChapter.isNotEmpty()) {
                     imageTokensByChapter[chapterIndex] = tokensForChapter
+                    addedTokens.add(chapterIndex to tokensForChapter)
                 }
                 val chunk = if (settings.readerMode == ReaderMode.VERTICAL) {
                     lazyImages(externalized)
@@ -863,9 +899,14 @@ internal fun TextReaderContent(
                 "window.__reader && window.__reader.prepend(${JSONObject.quote(payload)});"
             }
         }
-        if (script.isEmpty()) return
-        // A jump may have rebuilt the window while the payload was being built.
-        if (windowStart != startBefore || windowEnd != endBefore) return
+        // A jump may have rebuilt the window while the payload was being built; drop orphan tokens.
+        if (script.isEmpty() || windowStart != startBefore || windowEnd != endBefore) {
+            for ((chapterIdx, tokens) in addedTokens) {
+                imageTokensByChapter.remove(chapterIdx, tokens)
+                tokens.forEach { inlineImageStore.remove(it) }
+            }
+            return
+        }
         if (prepend) {
             // 前插的章节把 DOM 页码整体后移，pageBase 相应减小，保持「base + dom」不变。
             pageBase -= pagePrefix.getOrElse(startBefore) { 0 } -
@@ -1481,24 +1522,34 @@ internal fun TextReaderContent(
                         .padding(bottom = 4.dp)
                         .animateContentSize(),
                 ) {
-                val pagesInfo = estimatedTextPage(
-                    pageInfo = pageInfo,
-                    mode = settings.readerMode,
-                    pageBase = pageBase,
-                    totalPages = liveEstimatedTotalPages.value,
-                )
-                // 分页模式下进度条按"页"走：每页一个位置，百分比也由页码换算，
-                // 避免出现 2/2 页却停在 75% 这种页码与进度不一致的情况。
-                val pageProgress = pagesInfo?.let { (current, total) ->
-                    if (total > 1) (current - 1).toFloat() / (total - 1) else 1f
-                }
                 ReaderBottomBar(
-                    progress = { pageProgress ?: pageInfo.ratio },
+                    progress = {
+                        val pagesInfo = estimatedTextPage(
+                            pageInfo = pageInfo,
+                            mode = settings.readerMode,
+                            pageBase = pageBase,
+                            totalPages = liveEstimatedTotalPages.value,
+                        )
+                        pagesInfo?.let { (current, total) ->
+                            if (total > 1) (current - 1).toFloat() / (total - 1) else 1f
+                        } ?: pageInfo.ratio
+                    },
                     label = {
+                        val pagesInfo = estimatedTextPage(
+                            pageInfo = pageInfo,
+                            mode = settings.readerMode,
+                            pageBase = pageBase,
+                            totalPages = liveEstimatedTotalPages.value,
+                        )
                         if (pagesInfo != null) {
+                            val pRatio = if (pagesInfo.second > 1) {
+                                (pagesInfo.first - 1).toFloat() / (pagesInfo.second - 1)
+                            } else {
+                                1f
+                            }
                             stringResource(
                                 R.string.reader_progress_combo,
-                                percentOf(pageProgress ?: pageInfo.ratio),
+                                percentOf(pRatio),
                                 pagesInfo.first,
                                 pagesInfo.second,
                             )
@@ -1506,21 +1557,12 @@ internal fun TextReaderContent(
                             stringResource(R.string.reader_percent, percentOf(pageInfo.ratio))
                         }
                     },
-                    snapPages = pagesInfo?.second?.takeIf { settings.readerMode == ReaderMode.PAGED } ?: 0,
+                    snapPages = if (settings.readerMode == ReaderMode.PAGED) liveEstimatedTotalPages.value else 0,
                     onJump = { fraction ->
-                        val target = pagesInfo
-                        if (settings.readerMode == ReaderMode.PAGED && target != null && target.second > 1) {
-                            val pages = target.second
+                        val pages = liveEstimatedTotalPages.value
+                        if (settings.readerMode == ReaderMode.PAGED && pages > 1) {
                             val page = (fraction * (pages - 1)).roundToInt().coerceIn(0, pages - 1)
-                            // 首尾必须落到书的真正两端：带内联插图的章节按 1 个字符计入进度，
-                            // 「第一页中间」的偏移（0.5 页）会直接跳过封面/目录几章，停在第一段
-                            // 正文上——表现就是拉到最左却不是第一页、还能继续往左滑。
-                            val offset = when {
-                                page <= 0 -> 0L
-                                page >= pages - 1 -> (totalChars - 1L).coerceAtLeast(0L)
-                                else -> ((page + 0.5) * estimatedCharsPerPage).toLong()
-                            }.coerceIn(0L, (totalChars - 1L).coerceAtLeast(0L))
-                            jumpToOffset(offset)
+                            jumpToOffset(offsetForPage(page, pages))
                         } else {
                             jumpToFraction(fraction)
                         }
@@ -1543,7 +1585,10 @@ internal fun TextReaderContent(
                         }
                     },
                     onOpenSettings = {
-                        context.startActivity(Intent(context, ReaderSettingsActivity::class.java))
+                        context.startActivity(
+                            Intent(context, ReaderSettingsActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                        )
                     },
                     showTypography = true,
                     onTypographyToggle = {
@@ -1586,11 +1631,17 @@ internal fun TextReaderContent(
                         onSettingsChange = onSettingsChange,
                         onOpenAdvanced = {
                             activePanel = ReaderChromePanel.NONE
-                            context.startActivity(Intent(context, ReaderSettingsActivity::class.java))
+                            context.startActivity(
+                                Intent(context, ReaderSettingsActivity::class.java)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                            )
                         },
                         onOpenFontSettings = {
                             activePanel = ReaderChromePanel.NONE
-                            context.startActivity(Intent(context, ReaderFontSettingsActivity::class.java))
+                            context.startActivity(
+                                Intent(context, ReaderFontSettingsActivity::class.java)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION),
+                            )
                         },
                         containerColor = chromeBarColor,
                         contentColor = chromeContentColor,
@@ -1835,17 +1886,24 @@ private fun buildBookHtml(
     return HTML_HEAD + body + HTML_TAIL
 }
 
-/** 内联图片「降采样后字节」的小型 LRU：窗口重建/追加时避免重复解码与重编码。 */
-private object InlineImageOptimizedCache {
-    private const val MAX_BYTES = 12 * 1024 * 1024
+/** 会话级内联图片「降采样后字节」小型 LRU：窗口重建/追加时避免重复解码与重编码，离屏自动释放。 */
+private class InlineImageOptimizedCache {
     private val cache = object : android.util.LruCache<String, Pair<ByteArray, String>>(MAX_BYTES) {
         override fun sizeOf(key: String, value: Pair<ByteArray, String>): Int = value.first.size
     }
 
-    fun get(key: String): Pair<ByteArray, String>? = cache.get(key)?.let { it }
+    fun get(key: String): Pair<ByteArray, String>? = cache.get(key)
 
     fun put(key: String, value: Pair<ByteArray, String>) {
         cache.put(key, value)
+    }
+
+    fun clear() {
+        cache.evictAll()
+    }
+
+    private companion object {
+        private const val MAX_BYTES = 12 * 1024 * 1024
     }
 }
 
@@ -1871,6 +1929,7 @@ private fun externalizeInlineImages(
     html: String,
     store: ConcurrentHashMap<String, InlineImageResource>,
     tokenCounter: AtomicInteger,
+    optimizedCache: InlineImageOptimizedCache,
     maxImageWidthPx: Int = 0,
     tokenSink: ((String) -> Unit)? = null,
 ): String {
@@ -1878,13 +1937,14 @@ private fun externalizeInlineImages(
     return INLINE_DATA_URI.replace(html) { match ->
         val mime = match.groupValues[2]
         val payload = match.groupValues[3]
-        val rawBytes = runCatching { java.util.Base64.getDecoder().decode(payload) }.getOrNull()
-            ?: return@replace match.value
         val cacheKey = mime + ":" + payload.length + ":" + payload.hashCode()
-        val optimized = InlineImageOptimizedCache.get(cacheKey)
-            ?: downscaleInlineImage(rawBytes, mime, maxImageWidthPx).also {
-                InlineImageOptimizedCache.put(cacheKey, it)
+        val optimized = optimizedCache.get(cacheKey) ?: run {
+            val rawBytes = runCatching { java.util.Base64.getDecoder().decode(payload) }.getOrNull()
+                ?: return@replace match.value
+            downscaleInlineImage(rawBytes, mime, maxImageWidthPx).also {
+                optimizedCache.put(cacheKey, it)
             }
+        }
         val bytes = optimized.first
         val finalMime = optimized.second
         val token = "img" + tokenCounter.incrementAndGet()
@@ -2326,7 +2386,13 @@ private val HTML_TAIL = """
       window['$BRIDGE_NAME'].onTrimmed(keepFrom);
     }
   }
+  var pagedTrimRetryTimer = 0;
   function trimEarlierSectionsPaged() {
+    if (touching || performance.now() - lastScrollAt < 400) {
+      clearTimeout(pagedTrimRetryTimer);
+      pagedTrimRetryTimer = setTimeout(trimEarlierSectionsPaged, 450);
+      return;
+    }
     var now = Date.now();
     if (now - lastTrimAt < 1200) return;
     var secs = book.querySelectorAll('section.chapter');
@@ -2538,9 +2604,12 @@ private val HTML_TAIL = """
     r = clamp(r);
     refreshMetrics();
     if (mode === 'paged') {
+      beginNoSnap();
+      refreshSnapPoints();
       var pages = pagedPages();
       var p = Math.round(r * Math.max(0, pages - 1));
       scroll.scrollLeft = p * viewportWidth();
+      endNoSnap();
     } else {
       scroll.scrollTop = r * Math.max(0, scroll.scrollHeight - scroll.clientHeight);
     }
@@ -2550,7 +2619,6 @@ private val HTML_TAIL = """
       refreshSnapPoints();
       snapPageBoundary();
       report(true);
-      var rectDiff = book.getBoundingClientRect().left - scroll.getBoundingClientRect().left;
     }, 120);
   }
   var applyRetries = 0;
@@ -2627,16 +2695,27 @@ private val HTML_TAIL = """
     report();
   }
   // Volume keys: a short, snappy glide instead of the browser's longer smooth scroll.
+  var turnFastRaf = 0;
+  var turnFastNoSnap = false;
   function turnFast(delta) {
     if (mode !== 'paged') return;
+    if (turnFastRaf) {
+      cancelAnimationFrame(turnFastRaf);
+      turnFastRaf = 0;
+    }
     if (!cachedWidth) refreshMetrics();
     var pages = pagedPages();
     var p = Math.min(pages - 1, Math.max(0, pagedPage() + delta));
     var start = scroll.scrollLeft;
     var target = p * viewportWidth();
     if (Math.abs(target - start) < 1) {
+      if (turnFastNoSnap) { turnFastNoSnap = false; endNoSnap(); }
       report();
       return;
+    }
+    if (!turnFastNoSnap) {
+      beginNoSnap();
+      turnFastNoSnap = true;
     }
     var duration = 110;
     var startedAt = performance.now();
@@ -2645,12 +2724,14 @@ private val HTML_TAIL = """
       var eased = 1 - Math.pow(1 - t, 2);
       scroll.scrollLeft = start + (target - start) * eased;
       if (t < 1) {
-        requestAnimationFrame(step);
+        turnFastRaf = requestAnimationFrame(step);
       } else {
+        turnFastRaf = 0;
+        if (turnFastNoSnap) { turnFastNoSnap = false; endNoSnap(); }
         report();
       }
     }
-    requestAnimationFrame(step);
+    turnFastRaf = requestAnimationFrame(step);
   }
   function scrollViewport(delta) {
     if (mode === 'paged') {
