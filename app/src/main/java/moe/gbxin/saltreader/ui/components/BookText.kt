@@ -58,8 +58,7 @@ fun librarySortLabel(sort: LibrarySort): String = when (sort) {
 
 @Composable
 fun libraryLayoutLabel(layout: LibraryLayout): String = when (layout) {
-    LibraryLayout.COMPACT -> stringResource(R.string.common_layout_compact)
-    LibraryLayout.COMFORTABLE -> stringResource(R.string.common_layout_comfortable)
+    LibraryLayout.GRID -> stringResource(R.string.common_layout_grid)
     LibraryLayout.COVER_ONLY -> stringResource(R.string.common_layout_cover_only)
     LibraryLayout.LIST -> stringResource(R.string.common_layout_list)
 }

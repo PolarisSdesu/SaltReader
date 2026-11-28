@@ -28,15 +28,19 @@ import moe.gbxin.saltreader.data.ComicBook
 import moe.gbxin.saltreader.data.ImportReport
 import moe.gbxin.saltreader.data.LibraryFilter
 import moe.gbxin.saltreader.data.LibrarySort
+import moe.gbxin.saltreader.data.ShelfItem
+import moe.gbxin.saltreader.data.SmartFolderGrouper
 
 data class LibraryUiState(
     val ready: Boolean = false,
     val books: List<ComicBook> = emptyList(),
+    val shelfItems: List<ShelfItem> = emptyList(),
     val total: Int = 0,
     val query: String = "",
     val filteredQuery: String = "",
     val filter: LibraryFilter = LibraryFilter.ALL,
     val sort: LibrarySort = LibrarySort.RECENT,
+    val smartFolders: Boolean = true,
 ) {
     val isEmpty: Boolean get() = total == 0
     val noResults: Boolean get() = total > 0 && books.isEmpty()
@@ -82,6 +86,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
      * 变更（主题、阅读器偏好等）不会重新派发书单。
      */
     private val sortAscending = settings.state.map { it.librarySortAscending }.distinctUntilChanged()
+    private val smartFolders = settings.state.map { it.librarySmartFolders }.distinctUntilChanged()
 
     /** 自然升序比较器；降序由上层的 reversed() 得到，语义与原 LibraryScreen 一致。 */
     private fun comparatorFor(sort: LibrarySort): Comparator<ComicBook> = when (sort) {
@@ -116,11 +121,25 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             if (!matchesFilter(book, f) || !matchesQuery(book, q)) continue
             visible.add(book)
         }
-        LibraryUiState(ready, visible, books.size, q, q, f, s)
-    }.combine(sortAscending) { state, ascending ->
-        // 升降序统一由 VM 决定；LibraryScreen 不再二次排序。
+        LibraryUiState(
+            ready = ready,
+            books = visible,
+            total = books.size,
+            query = q,
+            filteredQuery = q,
+            filter = f,
+            sort = s,
+        )
+    }.combine(combine(sortAscending, smartFolders) { asc, grouped -> asc to grouped }) { state, (ascending, grouped) ->
+        // 升降序与智能文件夹聚合统一在 Default 线程完成；LibraryScreen 不做任何分组/排序计算。
         val comparator = comparatorFor(state.sort)
-        state.copy(books = state.books.sortedWith(if (ascending) comparator else comparator.reversed()))
+        val sortedBooks = state.books.sortedWith(if (ascending) comparator else comparator.reversed())
+        val items = if (grouped && state.filteredQuery.isBlank()) {
+            SmartFolderGrouper.group(sortedBooks, state.sort, ascending)
+        } else {
+            sortedBooks.map { ShelfItem.Single(it) }
+        }
+        state.copy(books = sortedBooks, shelfItems = items, smartFolders = grouped)
     }.combine(query) { state, rawQuery ->
         // 回显即时：输入框直接读 state.query，过滤结果仍跟随 debounce 后的值。
         state.copy(query = rawQuery)

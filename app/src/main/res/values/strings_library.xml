@@ -34,18 +34,32 @@
     <string name="library_import_progress_percent">%1$d%%</string>
 
     <string name="library_layout_title">Layout</string>
-    <string name="library_layout_mode">Layout mode</string>
-    <string name="library_layout_columns">Columns  %1$s</string>
+    <string name="library_layout_section_display">Display &amp; grouping</string>
+    <string name="library_layout_section_labels">Typography &amp; labels</string>
+    <string name="library_layout_smart_folders">Smart folders</string>
+    <string name="library_layout_smart_folders_supporting">Stack volumes of the same series into folders</string>
+    <string name="library_layout_columns">Columns</string>
     <string name="library_layout_columns_auto">Auto</string>
     <plurals name="library_layout_columns_custom">
-        <item quantity="one">Custom · %1$d column</item>
-        <item quantity="other">Custom · %1$d columns</item>
+        <item quantity="one">%1$d column</item>
+        <item quantity="other">%1$d columns</item>
     </plurals>
-    <string name="library_layout_title_size">Title size  %1$dsp</string>
+    <string name="library_layout_title_size">Title size</string>
     <string name="library_layout_meta_visible">Show labels</string>
     <string name="library_layout_meta_visible_supporting">Format / size / pages / progress / last read</string>
-    <string name="library_layout_meta_size">Label size  %1$dsp</string>
+    <string name="library_layout_meta_size">Label size</string>
     <string name="library_layout_meta_fields">Label fields</string>
+    <string name="library_layout_size_sp">%1$dsp</string>
+
+    <string name="library_folder_back">Back to shelf</string>
+    <plurals name="library_folder_count">
+        <item quantity="one">%1$d book</item>
+        <item quantity="other">%1$d books</item>
+    </plurals>
+    <plurals name="library_folder_meta_read">
+        <item quantity="one">%1$d book · %2$d read</item>
+        <item quantity="other">%1$d books · %2$d read</item>
+    </plurals>
 
     <plurals name="library_book_meta_pages">
         <item quantity="one">%1$d page · %2$s · %3$s</item>

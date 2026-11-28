@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class LibraryLayout { COMPACT, COMFORTABLE, COVER_ONLY, LIST }
+enum class LibraryLayout { GRID, COVER_ONLY, LIST }
 
 /** Font size for the reflowable (text EPUB) reader. */
 const val READER_FONT_SIZE_MIN_SP = 14
@@ -102,7 +102,7 @@ data class AppSettings(
     val readerFontDirectoryUri: String? = null,
     /** 字体目录的显示名，避免每次打开设置都去查 provider。 */
     val readerFontDirectoryLabel: String? = null,
-    val libraryLayout: LibraryLayout = LibraryLayout.COMFORTABLE,
+    val libraryLayout: LibraryLayout = LibraryLayout.GRID,
     val libraryColumns: Int = 0,
     val libraryTitleSizeSp: Int = 20,
     val librarySortAscending: Boolean = false,
@@ -110,6 +110,8 @@ data class AppSettings(
     val libraryMetaVisible: Boolean = true,
     val libraryMetaTextSizeSp: Int = LIBRARY_META_TEXT_DEFAULT_SP,
     val libraryMetaFields: Set<LibraryMetaField> = DEFAULT_LIBRARY_META_FIELDS,
+    /** 智能文件夹：将同系列多卷/多话书籍自动堆叠归类为文件夹。 */
+    val librarySmartFolders: Boolean = true,
 )
 
 class SettingsRepository internal constructor(private val prefs: SharedPreferences) {
@@ -157,7 +159,11 @@ class SettingsRepository internal constructor(private val prefs: SharedPreferenc
             .coerceIn(READER_PAGE_INDICATOR_SIZE_MIN_SP, READER_PAGE_INDICATOR_SIZE_MAX_SP),
         readerBatteryIndicator = prefs.getBoolean("reader_battery_indicator", true),
         readerLiveUpdate = prefs.getBoolean("reader_live_update", false),
-        libraryLayout = runCatching { LibraryLayout.valueOf(prefs.getString("library_layout", LibraryLayout.COMFORTABLE.name)!!) }.getOrDefault(LibraryLayout.COMFORTABLE),
+        libraryLayout = when (prefs.getString("library_layout", LibraryLayout.GRID.name)) {
+            "COVER_ONLY" -> LibraryLayout.COVER_ONLY
+            "LIST" -> LibraryLayout.LIST
+            else -> LibraryLayout.GRID
+        },
         libraryColumns = prefs.getInt("library_columns", 0),
         libraryTitleSizeSp = prefs.getInt("library_title_size", 20),
         librarySortAscending = prefs.getBoolean("library_sort_ascending", false),
@@ -168,6 +174,7 @@ class SettingsRepository internal constructor(private val prefs: SharedPreferenc
         libraryMetaFields = parseMetaFields(
             prefs.getString("library_meta_fields", DEFAULT_LIBRARY_META_FIELDS.joinToString(",") { it.name }),
         ),
+        librarySmartFolders = prefs.getBoolean("library_smart_folders", true),
     )
 
     /**
@@ -269,6 +276,9 @@ class SettingsRepository internal constructor(private val prefs: SharedPreferenc
             }
             if (next.libraryMetaFields != old.libraryMetaFields) {
                 putString("library_meta_fields", next.libraryMetaFields.joinToString(",") { it.name })
+            }
+            if (next.librarySmartFolders != old.librarySmartFolders) {
+                putBoolean("library_smart_folders", next.librarySmartFolders)
             }
         }
     }

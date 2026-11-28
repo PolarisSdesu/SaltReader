@@ -31,17 +31,29 @@
     <string name="library_import_progress_percent">%1$d%%</string>
 
     <string name="library_layout_title">布局</string>
-    <string name="library_layout_mode">布局模式</string>
-    <string name="library_layout_columns">列数  %1$s</string>
+    <string name="library_layout_section_display">显示与分组</string>
+    <string name="library_layout_section_labels">文字与标签</string>
+    <string name="library_layout_smart_folders">智能文件夹</string>
+    <string name="library_layout_smart_folders_supporting">按书名前缀将同系列多卷自动叠成文件夹</string>
+    <string name="library_layout_columns">列数</string>
     <string name="library_layout_columns_auto">自动</string>
     <plurals name="library_layout_columns_custom">
-        <item quantity="other">自定义 · %1$d 列</item>
+        <item quantity="other">%1$d 列</item>
     </plurals>
-    <string name="library_layout_title_size">书名大小  %1$dsp</string>
+    <string name="library_layout_title_size">书名大小</string>
     <string name="library_layout_meta_visible">显示标签</string>
     <string name="library_layout_meta_visible_supporting">格式 / 大小 / 页数 / 进度 / 最近阅读</string>
-    <string name="library_layout_meta_size">标签字号  %1$dsp</string>
+    <string name="library_layout_meta_size">标签字号</string>
     <string name="library_layout_meta_fields">标签内容</string>
+    <string name="library_layout_size_sp">%1$dsp</string>
+
+    <string name="library_folder_back">返回书架</string>
+    <plurals name="library_folder_count">
+        <item quantity="other">%1$d 本</item>
+    </plurals>
+    <plurals name="library_folder_meta_read">
+        <item quantity="other">%1$d 本 · 已读 %2$d 本</item>
+    </plurals>
 
     <plurals name="library_book_meta_pages">
         <item quantity="other">%1$d 页 · %2$s · %3$s</item>

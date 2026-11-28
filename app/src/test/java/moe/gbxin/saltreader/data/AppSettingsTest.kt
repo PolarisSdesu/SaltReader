@@ -56,6 +56,7 @@ class AppSettingsTest {
             libraryMetaVisible = false,
             libraryMetaTextSizeSp = 16,
             libraryMetaFields = setOf(LibraryMetaField.FORMAT, LibraryMetaField.LAST_READ),
+            librarySmartFolders = false,
         )
 
         SettingsRepository(prefs).update { expected }

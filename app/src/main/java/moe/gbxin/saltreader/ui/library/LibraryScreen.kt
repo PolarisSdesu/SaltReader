@@ -4,17 +4,23 @@ package moe.gbxin.saltreader.ui.library
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -71,7 +77,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.SnackbarHost
@@ -109,6 +118,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -130,6 +140,7 @@ import moe.gbxin.saltreader.data.LIBRARY_META_TEXT_MIN_SP
 import moe.gbxin.saltreader.data.LibraryLayout
 import moe.gbxin.saltreader.data.LibraryMetaField
 import moe.gbxin.saltreader.data.LibrarySort
+import moe.gbxin.saltreader.data.ShelfItem
 import moe.gbxin.saltreader.ui.components.ComicCover
 import moe.gbxin.saltreader.ui.components.TooltipIconButton
 import moe.gbxin.saltreader.ui.components.bookFormatLabel
@@ -143,7 +154,7 @@ import moe.gbxin.saltreader.ui.components.SaltLoading
 import moe.gbxin.saltreader.util.formatBytes
 
 /** 列表模式封面显示宽 64dp，约 200px 解码足够清晰，也避免按默认 640px 解码浪费内存。 */
-private const val LIST_COVER_TARGET_WIDTH_PX = 200
+internal const val LIST_COVER_TARGET_WIDTH_PX = 200
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -172,8 +183,10 @@ fun LibraryScreen(
     var showLayoutSheet by rememberSaveable { mutableStateOf(false) }
     var selectedBookId by rememberSaveable { mutableStateOf<String?>(null) }
     // 选中项直接读仓库快照，不再额外订阅整份 books 列表造成重复重组。
-    val selectedBook = remember(selectedBookId) {
-        selectedBookId?.let { id -> repo.books.value.firstOrNull { it.id == id } }
+    val selectedBook = remember(selectedBookId, state.books) {
+        selectedBookId?.let { id ->
+            state.books.firstOrNull { it.id == id } ?: repo.books.value.firstOrNull { it.id == id }
+        }
     }
     val topBarState = rememberTopAppBarState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(topBarState)
@@ -193,8 +206,6 @@ fun LibraryScreen(
         when {
             libraryLayout == LibraryLayout.LIST -> 1
             libraryColumns > 0 -> libraryColumns
-            libraryLayout == LibraryLayout.COMPACT -> 3
-            libraryLayout == LibraryLayout.COVER_ONLY -> 2
             else -> 2
         }
     }
@@ -335,7 +346,8 @@ fun LibraryScreen(
                 } else {
                     item(key = "shelf-header", contentType = "header", span = { GridItemSpan(maxLineSpan) }) {
                         ShelfHeader(
-                            state = state,
+                            selectedFilter = state.filter,
+                            selectedSort = state.sort,
                             sortAscending = sortAscending,
                             onFilter = vm::setFilter,
                             onSort = vm::setSort,
@@ -349,24 +361,42 @@ fun LibraryScreen(
                         }
                     } else {
                         items(
-                            items = state.books,
-                            key = { it.id },
-                            contentType = { "book" },
-                        ) { book ->
-                            BookCard(
-                                book = book,
-                                coverFile = remember(book.id) { repo.coverFile(book) },
-                                coverTargetWidthPx = coverTargetWidthPx,
-                                titleSizeSp = titleSizeSp,
-                                listMode = listMode,
-                                coverOnly = libraryLayout == LibraryLayout.COVER_ONLY,
-                                showMeta = metaVisible,
-                                metaTextSizeSp = metaTextSizeSp,
-                                metaFields = metaFields,
-                                onClick = { onOpenBook(book) },
-                                onLongClick = { selectedBookId = book.id },
-                                modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null),
-                            )
+                            items = state.shelfItems,
+                            key = { it.key },
+                            contentType = { if (it is ShelfItem.Folder) "folder" else "book" },
+                        ) { item ->
+                            when (item) {
+                                is ShelfItem.Single -> BookCard(
+                                    book = item.book,
+                                    coverFile = remember(item.book.id) { repo.coverFile(item.book) },
+                                    coverTargetWidthPx = coverTargetWidthPx,
+                                    titleSizeSp = titleSizeSp,
+                                    listMode = listMode,
+                                    coverOnly = libraryLayout == LibraryLayout.COVER_ONLY,
+                                    showMeta = metaVisible,
+                                    metaTextSizeSp = metaTextSizeSp,
+                                    metaFields = metaFields,
+                                    onClick = { onOpenBook(item.book) },
+                                    onLongClick = { selectedBookId = item.book.id },
+                                    modifier = Modifier.animateItem(),
+                                )
+                                is ShelfItem.Folder -> SmartFolderCard(
+                                    folder = item,
+                                    coverFile = remember(item.coverBook.id) { repo.coverFile(item.coverBook) },
+                                    coverTargetWidthPx = coverTargetWidthPx,
+                                    titleSizeSp = titleSizeSp,
+                                    listMode = listMode,
+                                    coverOnly = libraryLayout == LibraryLayout.COVER_ONLY,
+                                    showMeta = metaVisible,
+                                    metaTextSizeSp = metaTextSizeSp,
+                                    onClick = {
+                                        context.startActivity(
+                                            FolderActivity.createIntent(context, item.key, item.title),
+                                        )
+                                    },
+                                    modifier = Modifier.animateItem(),
+                                )
+                            }
                         }
                     }
                 }
@@ -429,7 +459,7 @@ private fun ImportOverlay(vm: LibraryViewModel, modifier: Modifier = Modifier) {
  * 所以用 remember 固定「按字段投影」这条流本身，初始值直接取当前快照。
  */
 @Composable
-private fun <T> rememberSettingField(
+internal fun <T> rememberSettingField(
     settings: StateFlow<AppSettings>,
     selector: (AppSettings) -> T,
 ): State<T> {
@@ -441,8 +471,9 @@ private fun <T> rememberSettingField(
 }
 
 @Composable
-private fun ShelfHeader(
-    state: LibraryUiState,
+internal fun ShelfHeader(
+    selectedFilter: LibraryFilter,
+    selectedSort: LibrarySort,
     sortAscending: Boolean,
     onFilter: (LibraryFilter) -> Unit,
     onSort: (LibrarySort) -> Unit,
@@ -459,10 +490,10 @@ private fun ShelfHeader(
         ) {
             LibraryFilter.entries.forEach { filter ->
                 FilterChip(
-                    selected = state.filter == filter,
+                    selected = selectedFilter == filter,
                     onClick = { onFilter(filter) },
                     label = { Text(libraryFilterLabel(filter)) },
-                    leadingIcon = if (state.filter == filter) {
+                    leadingIcon = if (selectedFilter == filter) {
                         { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(FilterChipDefaults.IconSize)) }
                     } else null,
                 )
@@ -495,7 +526,7 @@ private fun ShelfHeader(
                             sortOpen = false
                         },
                         trailingIcon = {
-                            if (state.sort == sort) Icon(Icons.Filled.Check, contentDescription = null)
+                            if (selectedSort == sort) Icon(Icons.Filled.Check, contentDescription = null)
                         },
                     )
                 }
@@ -534,7 +565,7 @@ private fun ShelfHeader(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BookCard(
+internal fun BookCard(
     book: ComicBook,
     coverFile: File,
     coverTargetWidthPx: Int,
@@ -612,27 +643,176 @@ private fun BookCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * 智能文件夹卡片：封面按三层向右下角微偏移叠放（参考堆叠纸页视觉），角标展示卷数。
+ */
 @Composable
-private fun LayoutSheet(
+private fun SmartFolderCard(
+    folder: ShelfItem.Folder,
+    coverFile: File,
+    coverTargetWidthPx: Int,
+    titleSizeSp: Int,
+    listMode: Boolean,
+    coverOnly: Boolean,
+    showMeta: Boolean,
+    metaTextSizeSp: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val typography = MaterialTheme.typography
+    val titleStyle = remember(typography, titleSizeSp) {
+        typography.titleLarge.copy(fontSize = titleSizeSp.sp, lineHeight = (titleSizeSp + 6).sp)
+    }
+    val metaStyle = remember(typography, metaTextSizeSp) {
+        typography.bodySmall.copy(fontSize = metaTextSizeSp.sp, lineHeight = (metaTextSizeSp + 4).sp)
+    }
+    val meta = if (showMeta) {
+        if (folder.finishedCount > 0) {
+            pluralStringResource(
+                R.plurals.library_folder_meta_read,
+                folder.books.size,
+                folder.books.size,
+                folder.finishedCount,
+            )
+        } else {
+            pluralStringResource(R.plurals.library_folder_count, folder.books.size, folder.books.size)
+        }
+    } else {
+        ""
+    }
+    if (listMode) {
+        Card(
+            modifier = modifier.fillMaxWidth().clickable(onClick = onClick),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                SmartFolderCoverStack(
+                    folder = folder,
+                    coverFile = coverFile,
+                    coverTargetWidthPx = coverTargetWidthPx,
+                    stepDp = 3.dp,
+                    cornerDp = 6.dp,
+                    showProgress = false,
+                    modifier = Modifier.width(64.dp).aspectRatio(0.68f),
+                )
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(folder.title, style = titleStyle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (meta.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(meta, style = metaStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    } else {
+        Column(modifier.fillMaxWidth().clickable(onClick = onClick)) {
+            SmartFolderCoverStack(
+                folder = folder,
+                coverFile = coverFile,
+                coverTargetWidthPx = coverTargetWidthPx,
+                stepDp = 4.dp,
+                cornerDp = 10.dp,
+                showProgress = folder.hasProgress && folder.finishedCount < folder.books.size,
+                modifier = Modifier.fillMaxWidth().aspectRatio(0.68f),
+            )
+            if (!coverOnly) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    folder.title,
+                    style = titleStyle,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (meta.isNotEmpty()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(meta, style = metaStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 三层右下叠放封面：最底层与中间层用递减透明度呈现堆叠纸张感，顶层展示代表卷封面。
+ */
+@Composable
+private fun SmartFolderCoverStack(
+    folder: ShelfItem.Folder,
+    coverFile: File,
+    coverTargetWidthPx: Int,
+    stepDp: androidx.compose.ui.unit.Dp,
+    cornerDp: androidx.compose.ui.unit.Dp,
+    showProgress: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(cornerDp)
+    val layerColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val totalOffset = stepDp * 2
+    Box(modifier) {
+        // 第 3 层（最底层，向右下角偏移 2×step）
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = totalOffset, top = totalOffset)
+                .clip(shape)
+                .background(layerColor.copy(alpha = 0.22f)),
+        )
+        // 第 2 层（中间层，向右下角偏移 1×step）
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = stepDp, top = stepDp, end = stepDp, bottom = stepDp)
+                .clip(shape)
+                .background(layerColor.copy(alpha = 0.42f)),
+        )
+        // 第 1 层（最顶层主封面）
+        Card(
+            shape = shape,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = totalOffset, bottom = totalOffset),
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                ComicCover(
+                    book = folder.coverBook,
+                    coverFile = coverFile,
+                    modifier = Modifier.fillMaxSize(),
+                    radius = 0,
+                    targetWidthPx = coverTargetWidthPx,
+                )
+                if (showProgress) {
+                    LinearProgressIndicator(
+                        progress = { folder.averageProgress },
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun LayoutSheet(
     settingsState: StateFlow<AppSettings>,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // 版面设置页需要整份 settings，订阅放在组件内部：sheet 关闭时不再有任何整体订阅。
     val settings by settingsState.collectAsStateWithLifecycle()
-    // New sheet-state API: skip the half-expanded stop by only enabling Hidden/Expanded.
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
     )
-    // Slider drafts: the settings store is only written on onValueChangeFinished so dragging does
-    // not thrash SharedPreferences. Both are re-synced when the stored value changes elsewhere.
     var columnDraft by remember(settings.libraryColumns) { mutableFloatStateOf(settings.libraryColumns.toFloat()) }
     var titleSizeDraft by remember(settings.libraryTitleSizeSp) { mutableFloatStateOf(settings.libraryTitleSizeSp.toFloat()) }
     var metaSizeDraft by remember(settings.libraryMetaTextSizeSp) { mutableFloatStateOf(settings.libraryMetaTextSizeSp.toFloat()) }
-    // Material3 1.5 state-based Sliders: the state owns the thumb, the drafts are the persisted
-    // values committed in onValueChangeFinished. Follow external changes unless dragging.
     val columnSlider = rememberSliderState(value = columnDraft, steps = 5, trackRange = 0f..6f)
     val titleSizeSlider = rememberSliderState(value = titleSizeDraft, steps = 13, trackRange = 14f..28f)
     val metaSizeSlider = rememberSliderState(
@@ -649,119 +829,236 @@ private fun LayoutSheet(
     LaunchedEffect(metaSizeDraft) {
         if (!metaSizeSlider.isDragging && metaSizeSlider.value != metaSizeDraft) metaSizeSlider.value = metaSizeDraft
     }
+
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding()
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(start = 24.dp, end = 24.dp, bottom = 28.dp),
         ) {
-            Text(stringResource(R.string.library_layout_title), style = MaterialTheme.typography.headlineSmall)
+            Text(
+                text = stringResource(R.string.library_layout_title),
+                style = MaterialTheme.typography.titleLarge,
+            )
+
             Spacer(Modifier.height(20.dp))
-            Text(stringResource(R.string.library_layout_mode), style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LibraryLayout.entries.forEach { layout ->
-                    FilterChip(
+            Text(
+                text = stringResource(R.string.library_layout_section_display),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(12.dp))
+
+            // 互斥单选布局模式：使用 M3 SingleChoiceSegmentedButtonRow 而非多选 FilterChip。
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                val layouts = LibraryLayout.entries
+                layouts.forEachIndexed { index, layout ->
+                    SegmentedButton(
                         selected = settings.libraryLayout == layout,
                         onClick = {
-                            // A preset owns the column count again: drop any custom value so
-                            // "紧凑/松散/仅封面" actually take effect.
                             columnDraft = 0f
                             onSettingsChange { it.copy(libraryLayout = layout, libraryColumns = 0) }
                         },
-                        label = { Text(libraryLayoutLabel(layout)) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(20.dp))
-            Text(
-                stringResource(R.string.library_layout_columns, columnLabel(columnDraft.roundToInt())),
-                style = MaterialTheme.typography.titleSmall,
-            )
-            Slider(
-                state = columnSlider,
-                onValueChange = { value ->
-                    columnDraft = value
-                    columnSlider.value = value
-                },
-                onValueChangeFinished = {
-                    val value = columnDraft.roundToInt()
-                    onSettingsChange { it.copy(libraryColumns = value) }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(
-                stringResource(R.string.library_layout_title_size, titleSizeDraft.roundToInt()),
-                style = MaterialTheme.typography.titleSmall,
-            )
-            Slider(
-                state = titleSizeSlider,
-                onValueChange = { value ->
-                    titleSizeDraft = value
-                    titleSizeSlider.value = value
-                },
-                onValueChangeFinished = {
-                    val value = titleSizeDraft.roundToInt()
-                    onSettingsChange { it.copy(libraryTitleSizeSp = value) }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(20.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.library_layout_meta_visible), style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        stringResource(R.string.library_layout_meta_visible_supporting),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = settings.libraryMetaVisible,
-                    onCheckedChange = { visible -> onSettingsChange { it.copy(libraryMetaVisible = visible) } },
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-            Text(
-                stringResource(R.string.library_layout_meta_size, metaSizeDraft.roundToInt()),
-                style = MaterialTheme.typography.titleSmall,
-            )
-            Slider(
-                state = metaSizeSlider,
-                onValueChange = { value ->
-                    metaSizeDraft = value
-                    metaSizeSlider.value = value
-                },
-                onValueChangeFinished = {
-                    onSettingsChange { it.copy(libraryMetaTextSizeSp = metaSizeDraft.roundToInt()) }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(stringResource(R.string.library_layout_meta_fields), style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LibraryMetaField.entries.forEach { field ->
-                    val selected = field in settings.libraryMetaFields
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            val next = if (selected) settings.libraryMetaFields - field
-                            else settings.libraryMetaFields + field
-                            onSettingsChange { it.copy(libraryMetaFields = next) }
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = layouts.size),
+                        icon = {},
+                        label = {
+                            Text(
+                                text = libraryLayoutLabel(layout),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         },
-                        label = { Text(metaFieldLabel(field)) },
                     )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = settings.libraryLayout != LibraryLayout.LIST,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(Modifier.padding(top = 16.dp)) {
+                    LayoutSliderRow(
+                        title = stringResource(R.string.library_layout_columns),
+                        valueText = columnLabel(columnDraft.roundToInt()),
+                        sliderState = columnSlider,
+                        onValueChange = { value ->
+                            columnDraft = value
+                            columnSlider.value = value
+                        },
+                        onValueChangeFinished = {
+                            onSettingsChange { it.copy(libraryColumns = columnDraft.roundToInt()) }
+                        },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            LayoutSwitchRow(
+                title = stringResource(R.string.library_layout_smart_folders),
+                supporting = stringResource(R.string.library_layout_smart_folders_supporting),
+                checked = settings.librarySmartFolders,
+                onCheckedChange = { enabled ->
+                    onSettingsChange { it.copy(librarySmartFolders = enabled) }
+                },
+            )
+
+            AnimatedVisibility(
+                visible = settings.libraryLayout != LibraryLayout.COVER_ONLY,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column {
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = stringResource(R.string.library_layout_section_labels),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    LayoutSliderRow(
+                        title = stringResource(R.string.library_layout_title_size),
+                        valueText = stringResource(R.string.library_layout_size_sp, titleSizeDraft.roundToInt()),
+                        sliderState = titleSizeSlider,
+                        onValueChange = { value ->
+                            titleSizeDraft = value
+                            titleSizeSlider.value = value
+                        },
+                        onValueChangeFinished = {
+                            onSettingsChange { it.copy(libraryTitleSizeSp = titleSizeDraft.roundToInt()) }
+                        },
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+                    LayoutSwitchRow(
+                        title = stringResource(R.string.library_layout_meta_visible),
+                        supporting = stringResource(R.string.library_layout_meta_visible_supporting),
+                        checked = settings.libraryMetaVisible,
+                        onCheckedChange = { visible ->
+                            onSettingsChange { it.copy(libraryMetaVisible = visible) }
+                        },
+                    )
+
+                    AnimatedVisibility(
+                        visible = settings.libraryMetaVisible,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        Column(Modifier.padding(top = 8.dp)) {
+                            LayoutSliderRow(
+                                title = stringResource(R.string.library_layout_meta_size),
+                                valueText = stringResource(R.string.library_layout_size_sp, metaSizeDraft.roundToInt()),
+                                sliderState = metaSizeSlider,
+                                onValueChange = { value ->
+                                    metaSizeDraft = value
+                                    metaSizeSlider.value = value
+                                },
+                                onValueChangeFinished = {
+                                    onSettingsChange { it.copy(libraryMetaTextSizeSp = metaSizeDraft.roundToInt()) }
+                                },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = stringResource(R.string.library_layout_meta_fields),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                LibraryMetaField.entries.forEach { field ->
+                                    val selected = field in settings.libraryMetaFields
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            val next = if (selected) {
+                                                settings.libraryMetaFields - field
+                                            } else {
+                                                settings.libraryMetaFields + field
+                                            }
+                                            onSettingsChange { it.copy(libraryMetaFields = next) }
+                                        },
+                                        leadingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Check,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        label = { Text(metaFieldLabel(field)) },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LayoutSwitchRow(
+    title: String,
+    supporting: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 16.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = supporting,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LayoutSliderRow(
+    title: String,
+    valueText: String,
+    sliderState: androidx.compose.material3.SliderState,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            state = sliderState,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -815,7 +1112,7 @@ private fun EmptyLibrary(onChooseFolder: () -> Unit) {
 }
 
 @Composable
-private fun NoResults(searching: Boolean) {
+internal fun NoResults(searching: Boolean) {
     Column(
         Modifier.fillMaxWidth().padding(vertical = 64.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -866,7 +1163,7 @@ private fun ImportProgress(state: ImportUiState) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BookActionsSheet(
+internal fun BookActionsSheet(
     book: ComicBook,
     coverFile: File,
     onDismiss: () -> Unit,

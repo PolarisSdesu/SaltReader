@@ -45,6 +45,13 @@
             tools:targetApi="33"
             android:theme="@style/Theme.SaltReader" />
         <activity
+            android:name=".ui.library.FolderActivity"
+            android:exported="false"
+            android:configChanges="locale|layoutDirection|fontScale|uiMode|colorMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density"
+            android:enableOnBackInvokedCallback="true"
+            tools:targetApi="33"
+            android:theme="@style/Theme.SaltReader" />
+        <activity
             android:name=".ui.reader.ReaderActivity"
             android:exported="false"
             android:configChanges="locale|layoutDirection|fontScale|uiMode|colorMode|orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density"

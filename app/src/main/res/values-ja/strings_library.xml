@@ -31,17 +31,29 @@
     <string name="library_import_progress_percent">%1$d%%</string>
 
     <string name="library_layout_title">レイアウト</string>
-    <string name="library_layout_mode">レイアウトモード</string>
-    <string name="library_layout_columns">列数  %1$s</string>
+    <string name="library_layout_section_display">表示とグループ化</string>
+    <string name="library_layout_section_labels">文字とラベル</string>
+    <string name="library_layout_smart_folders">スマートフォルダ</string>
+    <string name="library_layout_smart_folders_supporting">同じシリーズの巻を自動でフォルダにまとめる</string>
+    <string name="library_layout_columns">列数</string>
     <string name="library_layout_columns_auto">自動</string>
     <plurals name="library_layout_columns_custom">
-        <item quantity="other">カスタム · %1$d 列</item>
+        <item quantity="other">%1$d 列</item>
     </plurals>
-    <string name="library_layout_title_size">タイトルサイズ  %1$dsp</string>
+    <string name="library_layout_title_size">タイトルサイズ</string>
     <string name="library_layout_meta_visible">ラベルを表示</string>
     <string name="library_layout_meta_visible_supporting">形式 / サイズ / ページ数 / 進捗 / 最終閲覧</string>
-    <string name="library_layout_meta_size">ラベルサイズ  %1$dsp</string>
+    <string name="library_layout_meta_size">ラベルサイズ</string>
     <string name="library_layout_meta_fields">ラベルの項目</string>
+    <string name="library_layout_size_sp">%1$dsp</string>
+
+    <string name="library_folder_back">本棚に戻る</string>
+    <plurals name="library_folder_count">
+        <item quantity="other">%1$d 冊</item>
+    </plurals>
+    <plurals name="library_folder_meta_read">
+        <item quantity="other">%1$d 冊 · %2$d 冊既読</item>
+    </plurals>
 
     <plurals name="library_book_meta_pages">
         <item quantity="other">%1$d ページ · %2$s · %3$s</item>
