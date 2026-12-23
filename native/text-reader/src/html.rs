@@ -261,12 +261,9 @@ pub(crate) fn parse_html_blocks(html: &str, css_rules: &[CssRule], base_after: &
                 continue;
             }
             if !closing {
-                let style_attr = attr_value(attributes, "style").unwrap_or_default();
-                let class_attr = attr_value(attributes, "class").unwrap_or_default();
-                let inline_none = style_attr
-                    .to_ascii_lowercase()
-                    .split(';')
-                    .any(|decl| decl.replace(' ', "") == "display:none");
+                let style_attr = attr_value_ref(attributes, "style").unwrap_or("");
+                let class_attr = attr_value_ref(attributes, "class").unwrap_or("");
+                let inline_none = has_inline_display_none(style_attr);
                 let hidden_attr = attributes
                     .split_whitespace()
                     .any(|part| part.eq_ignore_ascii_case("hidden"));
@@ -274,7 +271,10 @@ pub(crate) fn parse_html_blocks(html: &str, css_rules: &[CssRule], base_after: &
                     tag.as_str(),
                     "img" | "br" | "hr" | "meta" | "link" | "input" | "source" | "col"
                 );
-                if inline_none || hidden_attr || rules_display_none(&tag, &class_attr, css_rules) {
+                if inline_none
+                    || hidden_attr
+                    || rules_display_none(&tag, class_attr, css_rules, &tag_rules, &class_rules)
+                {
                     if !void {
                         hidden = Some((tag.clone(), 1));
                     }
@@ -543,7 +543,7 @@ pub(crate) fn parse_html_blocks(html: &str, css_rules: &[CssRule], base_after: &
                     text.push_str(&format!("{}. ", counter));
                 }
                 tag_stack.push(tag.clone());
-                let class_attr = attr_value(attributes, "class");
+                let class_attr = attr_value_ref(attributes, "class");
                 let mut style = default_style_for_tag(&tag).unwrap_or_default();
                 // <ol> 的 li 已经写入 "1. " 前缀，不能再叠加 "•"。
                 if tag == "li" && !ol_stack.is_empty() {
@@ -551,26 +551,21 @@ pub(crate) fn parse_html_blocks(html: &str, css_rules: &[CssRule], base_after: &
                 }
                 current_style = style;
                 apply_stack_css(&mut current_style, &tag_stack, css_rules, &tag_rules);
-                if let Some(classes) = &class_attr {
-                    for class_name in classes.split_whitespace() {
-                        apply_class_css(&mut current_style, &tag, class_name, css_rules, &class_rules);
-                    }
-                }
-                if let Some(style_attr) = attr_value(attributes, "style") {
-                    let declarations: Vec<(String, String)> = style_attr
-                        .split(';')
-                        .filter_map(|declaration| {
-                            let (name, value) = declaration.split_once(':')?;
-                            Some((name.trim().to_lowercase(), value.trim().to_string()))
-                        })
-                        .collect();
-                    apply_declarations(&mut current_style, &declarations);
-                }
-                if let Some(classes) = &class_attr {
+                if let Some(classes) = class_attr {
                     for class_name in classes.split_whitespace() {
                         apply_known_class(&mut current_style, class_name);
                         apply_class_css(&mut current_style, &tag, class_name, css_rules, &class_rules);
                     }
+                }
+                if let Some(style_attr) = attr_value_ref(attributes, "style") {
+                    let declarations: Vec<(String, String)> = style_attr
+                        .split(';')
+                        .filter_map(|declaration| {
+                            let (name, value) = declaration.split_once(':')?;
+                            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                        })
+                        .collect();
+                    apply_declarations(&mut current_style, &declarations);
                 }
                 preserve = tag == "pre";
             } else if is_inline_tag(&tag) {
@@ -709,23 +704,54 @@ pub(crate) fn apply_class_css(
     }
 }
 
-/// CSS 规则里是否对该元素设置了 display:none（tag / .class 选择器）。
-pub(crate) fn rules_display_none(tag: &str, class_attr: &str, rules: &[CssRule]) -> bool {
-    let classes: Vec<&str> = class_attr.split_whitespace().collect();
-    for rule in rules {
-        if let Some(rule_tag) = &rule.tag
-            && rule_tag != tag
+/// 无分配检查内联 style 是否包含 display:none。
+fn has_inline_display_none(style_attr: &str) -> bool {
+    if style_attr.is_empty() {
+        return false;
+    }
+    for decl in style_attr.split(';') {
+        if let Some((name, value)) = decl.split_once(':')
+            && name.trim().eq_ignore_ascii_case("display")
+            && value.trim().eq_ignore_ascii_case("none")
         {
-            continue;
+            return true;
         }
-        if let Some(rule_class) = &rule.class_name
-            && !classes.contains(&rule_class.as_str())
-        {
-            continue;
-        }
-        for (name, value) in &rule.declarations {
-            if name == "display" && value.eq_ignore_ascii_case("none") {
+    }
+    false
+}
+
+/// CSS 规则里是否对该元素设置了 display:none（利用 tag/class 哈希索引避免 O(N×R) 全量扫描）。
+pub(crate) fn rules_display_none(
+    tag: &str,
+    class_attr: &str,
+    rules: &[CssRule],
+    tag_rules: &HashMap<&str, Vec<usize>>,
+    class_rules: &HashMap<&str, Vec<usize>>,
+) -> bool {
+    if let Some(ids) = tag_rules.get(tag) {
+        for &id in ids {
+            let Some(rule) = rules.get(id) else { continue };
+            if rule.class_name.is_some() {
+                continue;
+            }
+            if rule.declarations.iter().any(|(name, value)| name == "display" && value.eq_ignore_ascii_case("none")) {
                 return true;
+            }
+        }
+    }
+    if !class_attr.is_empty() {
+        for class_name in class_attr.split_whitespace() {
+            let Some(ids) = class_rules.get(class_name) else { continue };
+            for &id in ids {
+                let Some(rule) = rules.get(id) else { continue };
+                if let Some(rule_tag) = rule.tag.as_deref()
+                    && rule_tag != tag
+                {
+                    continue;
+                }
+                if rule.declarations.iter().any(|(name, value)| name == "display" && value.eq_ignore_ascii_case("none")) {
+                    return true;
+                }
             }
         }
     }
@@ -733,6 +759,10 @@ pub(crate) fn rules_display_none(tag: &str, class_attr: &str, rules: &[CssRule])
 }
 
 pub(crate) fn attr_value(attributes: &str, name: &str) -> Option<String> {
+    attr_value_ref(attributes, name).map(str::to_string)
+}
+
+pub(crate) fn attr_value_ref<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     // 单遍扫描属性名/值：不能对整串 to_lowercase 后再按字节偏移切（Unicode 大小写变换会改长度）。
     let bytes = attributes.as_bytes();
     let len = bytes.len();
@@ -779,7 +809,7 @@ pub(crate) fn attr_value(attributes: &str, name: &str) -> Option<String> {
             value = &attributes[value_start..index];
         }
         if attr_name.eq_ignore_ascii_case(name) {
-            return Some(value.to_string());
+            return Some(value);
         }
     }
     None

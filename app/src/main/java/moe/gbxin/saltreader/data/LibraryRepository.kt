@@ -134,9 +134,7 @@ class LibraryRepository(private val context: Context) {
         val loaded = readBooksFromDisk()
         val persistedTrees = context.contentResolver.persistedUriPermissions
             .mapTo(HashSet()) { it.uri.toString() }
-        val kept = loaded.filter { it.treeUri in persistedTrees }
-        val keptIds = kept.mapTo(HashSet()) { it.id }
-        val dropped = loaded.filterNot { it.id in keptIds }
+        val (kept, dropped) = loaded.partition { it.treeUri in persistedTrees }
 
         // 阅读进度是独立的小文件：覆盖 books.json 里的旧进度字段。
         progressEntries.putAll(readProgressFromDisk())
@@ -648,7 +646,7 @@ class LibraryRepository(private val context: Context) {
             return remote.use { reader ->
                 val images = reader.imageEntries()
                 val coverBytes = images.firstOrNull()?.let { entry ->
-                    reader.readEntry(entry.name, PageIndexing.MAX_PAGE_BYTES)
+                    reader.readEntry(entry, PageIndexing.MAX_PAGE_BYTES)
                 }
                 IndexedPages(images.size, coverBytes?.let { decodePage(it, COVER_WIDTH) })
             }
@@ -747,13 +745,14 @@ class LibraryRepository(private val context: Context) {
         val clean = title.trim().take(120)
         if (clean.isBlank()) return@withContext false
         val next = synchronized(stateLock) {
-            publish(_books.value.map { if (it.id == book.id) it.copy(title = clean) else it })
+            publish(_books.value.map { if (it.id == book.id) it.copy(title = clean) else it }, rebuildIndex = false)
             _books.value
         }
         persistBooks(next)
     }
 
     suspend fun setFinished(book: ComicBook, finished: Boolean): Boolean = withContext(Dispatchers.IO) {
+        var updatedBook: ComicBook? = null
         val next = synchronized(stateLock) {
             val now = System.currentTimeMillis()
             publish(
@@ -763,21 +762,22 @@ class LibraryRepository(private val context: Context) {
                             finished = finished,
                             currentPage = if (finished) max(0, it.pageCount - 1) else 0,
                             lastReadAt = if (finished) now else it.lastReadAt,
-                        )
+                        ).also { updated -> updatedBook = updated }
                     } else {
                         it
                     }
                 },
+                rebuildIndex = false,
             )
-            _books.value.firstOrNull { it.id == book.id }?.let(::refreshProgressEntry)
             _books.value
         }
+        updatedBook?.let(::refreshProgressEntry)
         persistBooks(next)
     }
 
     suspend fun setDirection(bookId: String, direction: ReadingDirection?) = withContext(Dispatchers.IO) {
         val next = synchronized(stateLock) {
-            publish(_books.value.map { if (it.id == bookId) it.copy(direction = direction) else it })
+            publish(_books.value.map { if (it.id == bookId) it.copy(direction = direction) else it }, rebuildIndex = false)
             _books.value
         }
         persistBooks(next)
@@ -1095,9 +1095,6 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
-    private fun textCacheFile(book: ComicBook): File =
-        File(textCacheDir, "${book.id}_${book.modifiedAt}_${book.sizeBytes}.html")
-
     private fun deleteTextCache(bookId: String) {
         textCacheDir.listFiles { file -> file.name.startsWith("${bookId}_") }?.forEach { it.delete() }
     }
@@ -1112,15 +1109,6 @@ class LibraryRepository(private val context: Context) {
         textCacheDir.listFiles()?.forEach { file ->
             if (file.name.substringBefore('_') in ids) file.delete()
         }
-    }
-
-    private fun copyDocumentToTemp(book: ComicBook, temp: File): Boolean = try {
-        openBookInputStream(context, book)?.use { input ->
-            temp.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
-        } != null
-    } catch (e: Exception) {
-        Log.w(TAG, "读取文字书失败：${book.title}", e)
-        false
     }
 
     /** 错误码 → 当前语言文案。 */
@@ -1168,12 +1156,12 @@ class LibraryRepository(private val context: Context) {
     /** 立即把未落盘的阅读进度写入 progress.json。 */
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun flushProgress() = withContext(Dispatchers.IO) {
-        if (dirtyProgress.isEmpty()) return@withContext
-        val pending = HashSet(dirtyProgress)
-        dirtyProgress.removeAll(pending)
-        if (progressEntries.isEmpty() && !progressFile.exists()) return@withContext
-        val snapshot = ProgressSnapshot(progressEntries.toMap())
         writeMutex.withLock {
+            if (dirtyProgress.isEmpty()) return@withLock
+            val pending = HashSet(dirtyProgress)
+            dirtyProgress.removeAll(pending)
+            if (progressEntries.isEmpty() && !progressFile.exists()) return@withLock
+            val snapshot = ProgressSnapshot(progressEntries.toMap())
             try {
                 // 进度是可丢失的派生数据：不 fsync，rename 已保证不会读到半成品。
                 writeFileAtomically(progressFile, sync = false) { out ->
@@ -1204,7 +1192,9 @@ class LibraryRepository(private val context: Context) {
     private fun publish(books: List<ComicBook>, rebuildIndex: Boolean = true) {
         _books.value = books
         if (rebuildIndex) {
-            bookIndex = books.withIndex().associate { it.value.id to it.index }
+            val map = HashMap<String, Int>(books.size)
+            for (i in books.indices) map[books[i].id] = i
+            bookIndex = map
         }
     }
 

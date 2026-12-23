@@ -133,14 +133,21 @@ object ReaderFonts {
     /** 字体 id 的稳定短哈希，同时用作缓存文件名与 CSS 族名。 */
     fun tokenFor(ref: ReaderFontRef): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(ref.id.toByteArray(Charsets.UTF_8))
-        val hex = digest.joinToString("") { "%02x".format(it) }
-        return hex.substring(0, 20)
+        val chars = CharArray(20)
+        for (i in 0 until 10) {
+            val byte = digest[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[byte ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[byte and 0x0F]
+        }
+        return String(chars)
     }
 
-    fun cacheFile(context: Context, ref: ReaderFontRef): File {
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+    fun cacheFile(context: Context, ref: ReaderFontRef, token: String = tokenFor(ref)): File {
         val extension = ref.label.substringAfterLast('.', "ttf").lowercase(Locale.ROOT)
             .let { if (it in FONT_EXTENSIONS) it else "ttf" }
-        return File(fontCacheDir(context), tokenFor(ref) + "." + extension)
+        return File(fontCacheDir(context), "$token.$extension")
     }
 
     /** 一份可直接交给 WebView 的字体资源。 */
@@ -165,11 +172,11 @@ object ReaderFonts {
             ReaderFontSource.SYSTEM -> ResolvedFont(quoteCssFamily(ref.key), null, null)
 
             ReaderFontSource.DOCUMENT -> {
-                val cached = ensureCached(context, ref)
+                val token = tokenFor(ref)
+                val cached = ensureCached(context, ref, token)
                 if (cached == null) {
                     ResolvedFont(null, null, null)
                 } else {
-                    val token = tokenFor(ref)
                     val familyName = documentFamilyName(token)
                     val url = FONT_URL_BASE + token
                     val resource = FontResource(token, cached, mimeFor(ref.label))
@@ -187,28 +194,32 @@ object ReaderFonts {
      * 复制字体文件到缓存（已存在则直接复用）。SAF 授权失效、provider 报错、字节为空
      * 都返回 null，调用方回退到默认字体栈而不是让整本书打不开。
      */
-    fun ensureCached(context: Context, ref: ReaderFontRef): File? {
-        val target = cacheFile(context, ref)
+    fun ensureCached(context: Context, ref: ReaderFontRef, token: String = tokenFor(ref)): File? {
+        val target = cacheFile(context, ref, token)
         if (target.isFile && target.length() > 0L) return target
         val uri = runCatching { ref.key.toUri() }.getOrNull() ?: return null
+        var temp: File? = null
         return runCatching {
-            target.parentFile?.mkdirs()
-            val temp = File(target.parentFile, target.name + ".tmp")
+            val dir = target.parentFile
+            dir?.mkdirs()
+            val tmpFile = File.createTempFile("${target.name}.", ".tmp", dir)
+            temp = tmpFile
             context.contentResolver.openInputStream(uri)?.use { input ->
-                temp.outputStream().use { output -> input.copyTo(output) }
+                tmpFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return@runCatching null
-            if (temp.length() <= 0L) {
-                temp.delete()
+            if (tmpFile.length() <= 0L) {
                 return@runCatching null
             }
-            if (!temp.renameTo(target)) {
-                temp.delete()
+            if (!tmpFile.renameTo(target)) {
+                if (target.isFile && target.length() > 0L) return@runCatching target
                 return@runCatching null
             }
             target
         }.getOrElse { error ->
             Log.w(TAG, "字体复制失败: ${ref.label}", error)
             null
+        }.also {
+            temp?.let { if (it.exists()) it.delete() }
         }
     }
 

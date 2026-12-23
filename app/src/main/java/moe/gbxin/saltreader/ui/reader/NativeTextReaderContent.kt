@@ -45,7 +45,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -289,7 +288,7 @@ internal fun NativeTextReaderContent(
         val width = (area.width - leftPadPx - rightPadPx).coerceAtLeast(32f)
         val height = (area.height - topPadPx - bottomPadPx).coerceAtLeast(64f)
         val layoutHeight = height
-        value = withContext(Dispatchers.IO) {
+        val outcome = withContext(Dispatchers.IO) {
             // 开书过程中 pageArea、系统栏 inset、字体解析会连续改变 key，原实现每次都发起一次
             // 整书排版（日志里常见 token 1/2/3 同时跑）。100ms 内的连续变化合并成一次；
             // produceState 重启会取消旧的 delay，所以只有最后一次真正开始排版。
@@ -297,9 +296,7 @@ internal fun NativeTextReaderContent(
             ensureActive()
             val typeface = nativeTypeface(context, settings)
             val monoTypeface = nativeMonoTypeface(context, settings)
-            typefaceState = typeface
-            monoTypefaceState = monoTypeface
-            val built0 = buildNativePageSet(
+            val built = buildNativePageSet(
                 chapters,
                 width,
                 layoutHeight,
@@ -318,24 +315,26 @@ internal fun NativeTextReaderContent(
                 imagePlaceholder = resources.getString(R.string.reader_image_placeholder),
                 imageDensity = density.density,
             )
-            // 纵向：直接使用 Rust 分页结果（保证内容完整），页面按真实内容高度连续堆叠。
-            val built = built0
-            if (built != null && built.pages.isNotEmpty()) {
-                // 分页完成的同一帧内决定页码：首次按保存进度，重排（字号/行距/页边距）按比例恢复。
-                val savedRatio = (savedProgress.toFloat() / totalChars.toFloat()).coerceIn(0f, 1f)
-                val ratio = when {
-                    !initialised -> initialRatioOverride?.coerceIn(0f, 1f) ?: savedRatio
-                    // 重排可能产生多套分页结果；没有锚点时回退到保存比例，禁止用 0 覆盖已恢复的页码。
-                    anchorRatio >= 0f -> anchorRatio
-                    savedProgress > 0L -> savedRatio
-                    else -> 0f
-                }
-                pageIndex = (ratio * (built.pages.size - 1)).roundToInt()
-                    .coerceIn(0, built.pages.size - 1)
-                initialised = true
-            }
-            built
+            Triple(typeface, monoTypeface, built)
         }
+        val (typeface, monoTypeface, built) = outcome
+        typefaceState = typeface
+        monoTypefaceState = monoTypeface
+        if (built != null && built.pages.isNotEmpty()) {
+            // 分页完成的同一帧内决定页码：首次按保存进度，重排（字号/行距/页边距）按比例恢复。
+            val savedRatio = (savedProgress.toFloat() / totalChars.toFloat()).coerceIn(0f, 1f)
+            val ratio = when {
+                !initialised -> initialRatioOverride?.coerceIn(0f, 1f) ?: savedRatio
+                // 重排可能产生多套分页结果；没有锚点时回退到保存比例，禁止用 0 覆盖已恢复的页码。
+                anchorRatio >= 0f -> anchorRatio
+                savedProgress > 0L -> savedRatio
+                else -> 0f
+            }
+            pageIndex = (ratio * (built.pages.size - 1)).roundToInt()
+                .coerceIn(0, built.pages.size - 1)
+            initialised = true
+        }
+        value = built
     }
 
     val totalPages = pageSet?.pages?.size ?: 0
@@ -367,8 +366,10 @@ internal fun NativeTextReaderContent(
             .filter { it in set.pages.indices }
             .distinct()
         val idsByPage = window.associateWith { pageImageIds(set, it) }
+        val keepIds = window.flatMap { idsByPage[it].orEmpty() }.toSet()
         val ordered = (listOf(anchor, safePageIndex) + window).distinct()
         val targetWidth = (set.contentWidthPx * 1.2f).roundToInt().coerceAtLeast(240)
+        var totalBytes = imageCache.values.sumOf { it.allocationByteCount.toLong() }
         for (page in ordered) {
             if (!currentCoroutineContext().isActive) break
             for (id in idsByPage[page].orEmpty()) {
@@ -376,27 +377,29 @@ internal fun NativeTextReaderContent(
                 val decoded = withContext(Dispatchers.IO) {
                     set.imageRefs.getOrNull(id)?.let { ref -> decodeInlineBitmap(ref, chapters, targetWidth) }
                 }
-                if (decoded != null) imageCache[id] = decoded
+                if (decoded != null) {
+                    imageCache[id] = decoded
+                    totalBytes += decoded.allocationByteCount.toLong()
+                }
                 // 字节预算：先按当前窗口保留，再淘汰远端图片，避免图片书 OOM。
-                var totalBytes = imageCache.values.sumOf { it.allocationByteCount.toLong() }
                 if (totalBytes > MAX_IMAGE_CACHE_BYTES) {
-                    val needed = window.flatMap { idsByPage[it].orEmpty() }.toSet()
                     for ((cacheId, cacheBitmap) in imageCache.toList()) {
                         if (totalBytes <= MAX_IMAGE_CACHE_BYTES) break
-                        if (cacheId in needed) continue
-                        totalBytes -= cacheBitmap.allocationByteCount
+                        if (cacheId in keepIds) continue
+                        totalBytes -= cacheBitmap.allocationByteCount.toLong()
                         imageCache.remove(cacheId)
                     }
                 }
             }
             if (imageCache.size > MAX_CACHED_IMAGES) {
-                val keep = window.flatMap { idsByPage[it].orEmpty() }.toSet()
-                imageCache.keys.filter { it !in keep }.take(4).forEach { imageCache.remove(it) }
+                val evict = imageCache.keys.filter { it !in keepIds }.take(4)
+                for (cacheId in evict) {
+                    imageCache.remove(cacheId)?.let { totalBytes -= it.allocationByteCount.toLong() }
+                }
             }
         }
         // 剔除不在预取窗口内的图片，控制内存。
-        val keep = window.flatMap { idsByPage[it].orEmpty() }.toSet()
-        imageCache.keys.filter { it !in keep }.forEach { imageCache.remove(it) }
+        imageCache.keys.filter { it !in keepIds }.forEach { imageCache.remove(it) }
     }
 
     val pageRatio = when {
@@ -567,9 +570,13 @@ internal fun NativeTextReaderContent(
         activityWindow?.let { WindowCompat.getInsetsController(it, view) }
     }
     DisposableEffect(insetsController) {
+        val prevLightStatus = insetsController?.isAppearanceLightStatusBars
+        val prevLightNav = insetsController?.isAppearanceLightNavigationBars
         insetsController?.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         onDispose {
+            if (prevLightStatus != null) insetsController.isAppearanceLightStatusBars = prevLightStatus
+            if (prevLightNav != null) insetsController.isAppearanceLightNavigationBars = prevLightNav
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -1047,6 +1054,7 @@ internal fun NativeTextReaderContent(
         onDebugProgress?.invoke(ratio, (pageIndex + 1).coerceAtMost(total), total)
     }
 
+    val sharedMarkPaint = remember { Paint().apply { color = 0x66F2C94C } }
     Box(modifier = modifier.fillMaxSize().background(readerBackground)) {
         // 页面：Rust 已断行，Canvas 逐行绘制；点按左右翻页、中间收起/展开 chrome。
         Box(
@@ -1261,7 +1269,6 @@ internal fun NativeTextReaderContent(
                                 // 与宽度测量同一套边界判定：兼容粗体/斜体/上下标等行内 run，
                                 // 跨 run 的中文—英文边界也要补 justifyExtra，否则行末会对不齐。
                                 var lastRenderedChar: Char? = null
-                                val markPaint = Paint().apply { color = 0x66F2C94C }
                                 fun flushText() {
                                     if (buffer.isEmpty()) return
                                     val basePaint = richPaintFor(
@@ -1273,18 +1280,15 @@ internal fun NativeTextReaderContent(
                                         richBig -> 1.15f
                                         else -> 1f
                                     }
-                                    val paint = if (sizeScale != 1f) {
-                                        Paint(basePaint).apply { textSize = basePaint.textSize * sizeScale }
-                                    } else {
-                                        basePaint
-                                    }
+                                    val savedTextSize = basePaint.textSize
+                                    if (sizeScale != 1f) basePaint.textSize = savedTextSize * sizeScale
+                                    val paint = basePaint
                                     // WebView: sup/sub 缩小并相对基线上下偏移。
                                     val runBaseline = when {
                                         richSup -> baseline - lineBox * 0.30f
                                         richSub -> baseline + lineBox * 0.14f
                                         else -> baseline
                                     }
-                                    val runText = buffer.toString()
                                     // 逐字绘制并在可拉伸边界补 justifyExtra，和 WebView 的
                                     // justify 一致；行内代码内部没有 CJK，因此不会被拉开。
                                     if (justifyExtra > 0f || richMark) {
@@ -1299,7 +1303,7 @@ internal fun NativeTextReaderContent(
                                             ) {
                                                 cursorX += justifyExtra
                                             }
-                                            val glyphWidth = paint.measureText(glyphChar.toString())
+                                            val glyphWidth = paint.measureText(buffer, glyphIndex, glyphIndex + 1)
                                             if (richMark) {
                                                 val metrics = paint.fontMetrics
                                                 canvas.nativeCanvas.drawRect(
@@ -1307,11 +1311,11 @@ internal fun NativeTextReaderContent(
                                                     runBaseline + metrics.ascent,
                                                     cursorX + glyphWidth,
                                                     runBaseline + metrics.descent,
-                                                    markPaint,
+                                                    sharedMarkPaint,
                                                 )
                                             }
                                             canvas.nativeCanvas.drawText(
-                                                glyphChar.toString(), cursorX, runBaseline, paint,
+                                                buffer, glyphIndex, glyphIndex + 1, cursorX, runBaseline, paint,
                                             )
                                             cursorX += glyphWidth
                                             if (!TextJustification.isDefaultIgnorable(glyphChar.code)) {
@@ -1319,12 +1323,17 @@ internal fun NativeTextReaderContent(
                                             }
                                         }
                                     } else {
-                                        canvas.nativeCanvas.drawText(runText, cursorX, runBaseline, paint)
-                                        cursorX += paint.measureText(runText)
-                                        lastRenderedChar = runText.lastOrNull { ch ->
-                                            !TextJustification.isDefaultIgnorable(ch.code)
+                                        canvas.nativeCanvas.drawText(buffer, 0, buffer.length, cursorX, runBaseline, paint)
+                                        cursorX += paint.measureText(buffer, 0, buffer.length)
+                                        for (i in buffer.length - 1 downTo 0) {
+                                            val ch = buffer[i]
+                                            if (!TextJustification.isDefaultIgnorable(ch.code)) {
+                                                lastRenderedChar = ch
+                                                break
+                                            }
                                         }
                                     }
+                                    if (sizeScale != 1f) basePaint.textSize = savedTextSize
                                     buffer.clear()
                                 }
                                 var richIndex = 0
@@ -1354,22 +1363,24 @@ internal fun NativeTextReaderContent(
                                                 line, richBold, richItalic, richUnderline,
                                                 richStrike, richMono,
                                             )
-                                            val readingPaint = Paint(basePaint).apply {
-                                                textSize = basePaint.textSize * 0.5f
-                                            }
+                                            val savedRubySize = basePaint.textSize
                                             val baseWidth = basePaint.measureText(base)
-                                            val readingWidth = readingPaint.measureText(reading)
+                                            basePaint.textSize = savedRubySize * 0.5f
+                                            val readingWidth = basePaint.measureText(reading)
                                             val rubyWidth = maxOf(baseWidth, readingWidth)
+                                            basePaint.textSize = savedRubySize
                                             canvas.nativeCanvas.drawText(base, cursorX, baseline, basePaint)
                                             if (reading.isNotEmpty()) {
                                                 // 注音居中画在基字上方，与 ruby-position: over 接近。
                                                 val readingX = cursorX + (rubyWidth - readingWidth) / 2f
+                                                basePaint.textSize = savedRubySize * 0.5f
                                                 canvas.nativeCanvas.drawText(
                                                     reading,
                                                     readingX,
-                                                    baseline - basePaint.textSize * 0.62f,
-                                                    readingPaint,
+                                                    baseline - savedRubySize * 0.62f,
+                                                    basePaint,
                                                 )
+                                                basePaint.textSize = savedRubySize
                                             }
                                             cursorX += rubyWidth
                                             lastRenderedChar = base.lastOrNull()
@@ -1450,9 +1461,7 @@ internal fun NativeTextReaderContent(
                                     val imageOnly = isImageOnlyPage(pageLines)
                                     val contentHeight = geometryHeight.coerceAtLeast(1f)
                                     // 满宽：整页单图，或“图片全宽显示”开启（纵向模式同样边到边）。
-                                    val fullBleed = imageOnly ||
-                                        (imageFullWidthEffective &&
-                                            (settings.readerMode == ReaderMode.VERTICAL || true))
+                                    val fullBleed = imageOnly || imageFullWidthEffective
                                     val imageBaseWidth = when {
                                         fullBleed -> size.width
                                         else -> contentWidth
@@ -1743,7 +1752,9 @@ internal fun NativeTextReaderContent(
                     ),
                 ) {
                     items(pages.size) { index ->
-                        val itemHeightDp = with(density) { pageContentHeightPx(pages[index]).toDp() }
+                        val itemHeightDp = remember(pageSet, index, density) {
+                            with(density) { pageContentHeightPx(pages[index]).toDp() }
+                        }
                         var lastTouch by remember { mutableStateOf(Offset.Zero) }
                         Box(
                             Modifier
@@ -1795,8 +1806,8 @@ internal fun NativeTextReaderContent(
                             .combinedClickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                                onClick = { handleReaderTap(lastTouch, view.width.toFloat(), safePageIndex) },
-                                onLongClick = { handleReaderLongPress(lastTouch, safePageIndex) },
+                                onClick = { handleReaderTap(lastTouch, view.width.toFloat(), pageIndexItem) },
+                                onLongClick = { handleReaderLongPress(lastTouch, pageIndexItem) },
                             ),
                     ) {
                         drawPage(pageLines, 0f, Float.NaN, true, -1)

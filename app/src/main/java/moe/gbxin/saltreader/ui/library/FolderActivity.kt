@@ -39,9 +39,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -59,7 +62,6 @@ import moe.gbxin.saltreader.data.ComicBook
 import moe.gbxin.saltreader.data.LibraryFilter
 import moe.gbxin.saltreader.data.LibraryLayout
 import moe.gbxin.saltreader.data.LibrarySort
-import moe.gbxin.saltreader.data.PageNameComparator
 import moe.gbxin.saltreader.data.ShelfItem
 import moe.gbxin.saltreader.data.SmartFolderGrouper
 import moe.gbxin.saltreader.ui.LocalizedActivity
@@ -149,33 +151,56 @@ private fun FolderScreen(
     var showLayoutSheet by rememberSaveable { mutableStateOf(false) }
     var selectedBookId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val folder = remember(allBooks, folderKey) {
-        SmartFolderGrouper.group(allBooks, LibrarySort.TITLE, ascending = true)
-            .firstOrNull { it is ShelfItem.Folder && it.key == folderKey } as? ShelfItem.Folder
+    val folderState by produceState<Pair<Boolean, ShelfItem.Folder?>>(
+        initialValue = false to null,
+        allBooks,
+        folderKey,
+        ready,
+    ) {
+        if (!ready) {
+            value = false to null
+            return@produceState
+        }
+        value = true to withContext(Dispatchers.Default) {
+            SmartFolderGrouper.group(allBooks, LibrarySort.TITLE, ascending = true)
+                .firstOrNull { it is ShelfItem.Folder && it.key == folderKey } as? ShelfItem.Folder
+        }
     }
+    val folderLoaded = folderState.first
+    val folder = folderState.second
     val folderTitle = folder?.title ?: initialTitle
-    val visibleBooks = remember(folder, filter, sort, sortAscending) {
+    val visibleBooks by produceState<List<ComicBook>>(
+        initialValue = emptyList(),
+        folder,
+        filter,
+        sort,
+        sortAscending,
+    ) {
         val members = folder?.books.orEmpty()
-        val filtered = members.filter { book ->
-            when (filter) {
-                LibraryFilter.ALL -> true
-                LibraryFilter.READING -> !book.finished && (book.currentPage > 0 || book.lastReadAt != null)
-                LibraryFilter.UNREAD -> book.currentPage == 0 && book.lastReadAt == null
-            }
+        if (members.isEmpty()) {
+            value = emptyList()
+            return@produceState
         }
-        val comparator: Comparator<ComicBook> = when (sort) {
-            LibrarySort.RECENT -> compareBy { it.lastReadAt ?: it.addedAt }
-            LibrarySort.ADDED -> compareBy { it.addedAt }
-            LibrarySort.TITLE -> Comparator { a, b ->
-                PageNameComparator.compare(a.title.trim(), b.title.trim())
+        value = withContext(Dispatchers.Default) {
+            val filtered = members.filter { book ->
+                when (filter) {
+                    LibraryFilter.ALL -> true
+                    LibraryFilter.READING -> !book.finished && (book.currentPage > 0 || book.lastReadAt != null)
+                    LibraryFilter.UNREAD -> book.currentPage == 0 && book.lastReadAt == null
+                }
             }
-            LibrarySort.PROGRESS -> compareBy { it.progress }
+            val comparator: Comparator<ComicBook> = when (sort) {
+                LibrarySort.RECENT -> compareBy { it.lastReadAt ?: it.addedAt }
+                LibrarySort.ADDED -> compareBy { it.addedAt }
+                LibrarySort.TITLE -> compareBy { it.title }
+                LibrarySort.PROGRESS -> compareBy { it.progress }
+            }
+            filtered.sortedWith(if (sortAscending) comparator else comparator.reversed())
         }
-        filtered.sortedWith(if (sortAscending) comparator else comparator.reversed())
     }
 
-    LaunchedEffect(ready, folder) {
-        if (ready && folder == null) onBack()
+    LaunchedEffect(ready, folderLoaded, folder) {
+        if (ready && folderLoaded && folder == null) onBack()
     }
 
     val snackbar = remember { SnackbarHostState() }

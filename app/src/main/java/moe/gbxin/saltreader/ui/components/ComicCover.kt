@@ -11,10 +11,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +41,7 @@ import moe.gbxin.saltreader.data.DerivedCoverRevision
 
 /**
  * Process-wide cover cache: covers are derived cache files, so evicting them is always safe.
- * 容量随进程堆自适应：1/8 堆，最多 64MB；小屏设备不会因为固定 32MB 而频繁抖动，大堆设备也
+ * 容量随进程堆自适应：1/8 堆，最多 48MB；小屏设备不会因为固定 32MB 而频繁抖动，大堆设备也
  * 不会把封面长期霸占内存。
  */
 private val COVER_CACHE_BYTES: Int = run {
@@ -84,10 +84,11 @@ private fun coverCacheKey(file: File, targetWidthPx: Int): String =
  */
 @Composable
 fun rememberCoverBitmap(file: File, targetWidthPx: Int = DEFAULT_TARGET_WIDTH_PX): ImageBitmap? {
-    val revision by DerivedCoverRevision.revision.collectAsState()
+    val revision by DerivedCoverRevision.revision.collectAsStateWithLifecycle()
     val bucket = coverWidthBucket(targetWidthPx)
-    val cached = remember(file.path, bucket, revision) { peekCoverBitmap(file, bucket) }
-    val bitmap by produceState<ImageBitmap?>(initialValue = cached, file.path, bucket, revision) {
+    val path = file.absolutePath
+    val cached = remember(path, bucket, revision) { peekCoverBitmap(file, bucket) }
+    val bitmap by produceState<ImageBitmap?>(initialValue = cached, path, bucket, revision) {
         value = cached ?: loadCoverBitmapSingleFlight(file, bucket)?.asImageBitmap()
     }
     return bitmap
@@ -151,10 +152,8 @@ fun ComicCover(
     targetWidthPx: Int = DEFAULT_TARGET_WIDTH_PX,
 ) {
     val bitmap = rememberCoverBitmap(coverFile, targetWidthPx)
-    val shape = RoundedCornerShape(radius.dp)
+    val shape = remember(radius) { RoundedCornerShape(radius.dp) }
     val accent = book.accent?.let { Color(it) } ?: MaterialTheme.colorScheme.primaryContainer
-    // Contrast-aware fallback foreground: dynamic color primaries can be light in dark themes.
-    val onAccent = if (accent.luminance() > 0.5f) Color(0xFF1A1C1E) else Color(0xFFF7EEDF)
     val backdrop = MaterialTheme.colorScheme.surfaceContainerHighest
     Box(modifier.clip(shape).background(backdrop)) {
         if (bitmap != null) {
@@ -172,6 +171,8 @@ fun ComicCover(
                 contentAlignment = Alignment.Center,
             ) {
                 if (showTitleFallback) {
+                    // Contrast-aware fallback foreground: dynamic color primaries can be light in dark themes.
+                    val onAccent = if (accent.luminance() > 0.5f) Color(0xFF1A1C1E) else Color(0xFFF7EEDF)
                     Text(
                         text = book.title.take(1),
                         color = onAccent,

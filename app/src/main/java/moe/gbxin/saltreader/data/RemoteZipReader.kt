@@ -57,7 +57,7 @@ internal class RemoteZipReader internal constructor(
     }
 
     /** 条目名→Entry 索引：与 [entries] 一样惰性构建并缓存，避免每次按名字线性扫描。 */
-    private fun entryIndex(): HashMap<String, Entry> = synchronized(lock) {
+    internal fun entryIndex(): HashMap<String, Entry> = synchronized(lock) {
         cachedEntryIndex ?: run {
             val list = entries()
             val index = HashMap<String, Entry>(list.size)
@@ -296,35 +296,29 @@ internal class RemoteZipReader internal constructor(
             val commentLength = directory.getShort(position + 32).toInt() and 0xFFFF
             var localHeaderOffset = directory.getInt(position + 42).toLong() and 0xFFFFFFFFL
 
-            val nameBytes = ByteArray(nameLength)
-            val nameSlice = directory.duplicate().apply { position(position + CENTRAL_HEADER_SIZE) }
-            nameSlice.get(nameBytes)
-            val name = String(nameBytes, Charsets.UTF_8)
+            val dirArray = directory.array()
+            val dirOffset = directory.arrayOffset() + position + CENTRAL_HEADER_SIZE
+            val name = String(dirArray, dirOffset, nameLength, Charsets.UTF_8)
 
             if (compressedSize == 0xFFFFFFFFL || uncompressedSize == 0xFFFFFFFFL || localHeaderOffset == 0xFFFFFFFFL) {
-                val extra = ByteArray(extraLength)
-                if (extraLength > 0) {
-                    val extraSlice = directory.duplicate().apply {
-                        position(position + CENTRAL_HEADER_SIZE + nameLength)
-                    }
-                    extraSlice.get(extra)
-                }
-                var extraPosition = 0
-                while (extraPosition + 4 <= extra.size) {
-                    val headerId = u16(extra, extraPosition)
-                    val fieldSize = u16(extra, extraPosition + 2)
+                val extraStart = position + CENTRAL_HEADER_SIZE + nameLength
+                val extraEnd = min(extraStart + extraLength, directory.limit())
+                var extraPosition = extraStart
+                while (extraPosition + 4 <= extraEnd) {
+                    val headerId = directory.getShort(extraPosition).toInt() and 0xFFFF
+                    val fieldSize = directory.getShort(extraPosition + 2).toInt() and 0xFFFF
                     if (headerId == ZIP64_EXTRA_ID) {
                         var cursor = extraPosition + 4
-                        if (uncompressedSize == 0xFFFFFFFFL && cursor + 8 <= extra.size) {
-                            uncompressedSize = u64(extra, cursor)
+                        if (uncompressedSize == 0xFFFFFFFFL && cursor + 8 <= extraEnd) {
+                            uncompressedSize = directory.getLong(cursor)
                             cursor += 8
                         }
-                        if (compressedSize == 0xFFFFFFFFL && cursor + 8 <= extra.size) {
-                            compressedSize = u64(extra, cursor)
+                        if (compressedSize == 0xFFFFFFFFL && cursor + 8 <= extraEnd) {
+                            compressedSize = directory.getLong(cursor)
                             cursor += 8
                         }
-                        if (localHeaderOffset == 0xFFFFFFFFL && cursor + 8 <= extra.size) {
-                            localHeaderOffset = u64(extra, cursor)
+                        if (localHeaderOffset == 0xFFFFFFFFL && cursor + 8 <= extraEnd) {
+                            localHeaderOffset = directory.getLong(cursor)
                         }
                     }
                     extraPosition += 4 + fieldSize

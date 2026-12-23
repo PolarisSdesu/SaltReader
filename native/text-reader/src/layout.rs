@@ -220,9 +220,8 @@ impl MarkerState {
         }
     }
 
-    /// 重新开启仍然生效的行内样式；顺序与嵌套无关（绘制端只关心布尔状态）。
-    fn reopen(&self) -> String {
-        let mut out = String::new();
+    /// 把仍然生效的行内样式直接写入目标缓冲区（零分配）。
+    fn write_reopen(&self, out: &mut String) {
         if self.bold {
             out.push('\u{E000}');
         }
@@ -252,7 +251,6 @@ impl MarkerState {
         if self.mark {
             out.push('\u{E012}');
         }
-        out
     }
 }
 
@@ -397,7 +395,7 @@ pub(crate) fn layout_blocks_with_chapters(
             }
             continue;
         }
-        if let Some(rows) = block.table.clone() {
+        if let Some(rows) = &block.table {
             let style = block.style;
             let size_px = font_size * style.size;
             let line_height_factor = style.line_height.unwrap_or(line_height_base);
@@ -690,7 +688,7 @@ pub(crate) fn layout_blocks_with_chapters(
                 has_content = false;
                 line_start_byte = byte_start + 1;
                 line_markers = markers;
-                line.push_str(&line_markers.reopen());
+                line_markers.write_reopen(&mut line);
                 continue;
             }
             // 记录行内样式标记，供折行后重新开启；\u000E 之后的字符按 0.92em 等宽估算。
@@ -757,13 +755,12 @@ pub(crate) fn layout_blocks_with_chapters(
                 }
                 let take = &block.text[line_start_byte..break_byte];
                 // 本行行首仍然生效的行内样式（例如折行落在 <code> 中间）。
-                let reopen = line_markers.reopen();
                 let mut next_markers = line_markers;
                 for ch in take.chars() {
                     next_markers.observe(ch);
                 }
                 line.clear();
-                line.push_str(&reopen);
+                line_markers.write_reopen(&mut line);
                 line.push_str(take.trim_end());
                 line_width = 0.0;
                 push_line(
@@ -803,7 +800,7 @@ pub(crate) fn layout_blocks_with_chapters(
                     .unwrap_or(block.text.len());
                 // 下一行从切点继续：把切点处仍然生效的样式重新写进新行。
                 line_markers = next_markers;
-                line.push_str(&line_markers.reopen());
+                line_markers.write_reopen(&mut line);
                 first_line = false;
                 start_indent = 0.0;
                 has_content = false;

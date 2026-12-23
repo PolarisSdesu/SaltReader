@@ -7,6 +7,7 @@ import android.net.Uri
 import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
@@ -39,7 +40,7 @@ internal object PageIndexing {
     fun isComicImageName(name: String): Boolean {
         val base = name.substringAfterLast('/')
         if (base.isEmpty() || base.startsWith("._") || base.startsWith(".")) return false
-        val ext = base.substringAfterLast('.', "").lowercase()
+        val ext = base.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return ext in imageExtensions
     }
 
@@ -87,7 +88,7 @@ internal object PageIndexing {
                         if (isComicImageName(entry.name)) {
                             images++
                             if (coverBytes == null && (entry.size <= 0L || entry.size <= MAX_PAGE_BYTES)) {
-                                coverBytes = readEntryBounded(zip, MAX_PAGE_BYTES)
+                                coverBytes = readBounded(zip, MAX_PAGE_BYTES)
                             }
                         }
                     }
@@ -118,18 +119,4 @@ internal object PageIndexing {
 
     /** 用 ContentResolver 打开 SAF PDF 并统计页数；失败返回 0。 */
     fun pdfPageCount(resolver: ContentResolver, uri: Uri): Int = pdfIndex(resolver, uri, 0).first
-
-    private fun readEntryBounded(input: InputStream, maxBytes: Long): ByteArray? {
-        val output = java.io.ByteArrayOutputStream(64 * 1024)
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > maxBytes) return null
-            output.write(buffer, 0, read)
-        }
-        return output.toByteArray()
-    }
 }

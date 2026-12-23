@@ -328,11 +328,6 @@ object EpubTocParser {
     /** 一个目录项：[href] 是目录文件内的相对路径，[title] 是已去标签的标签文本。 */
     data class TocTarget(val href: String, val title: String)
 
-    private val NCX_NAV_POINT = Regex(
-        "<navPoint\\b[^>]*>[\\s\\S]*?<navLabel\\b[^>]*>[\\s\\S]*?<text\\b[^>]*>([\\s\\S]*?)</text>" +
-            "[\\s\\S]*?<content\\b[^>]*?\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
-        RegexOption.IGNORE_CASE,
-    )
     private val NAV_TOC_BLOCK = Regex(
         "<nav\\b[^>]*(?:epub:)?type\\s*=\\s*(?:\"toc\"|'toc')[^>]*>([\\s\\S]*?)</nav\\s*>",
         RegexOption.IGNORE_CASE,
@@ -743,6 +738,7 @@ internal object EpubIndexer {
         val tocEntry: String?,
         /** manifest 里 properties 含 nav 的 EPUB3 导航文档。 */
         val navEntry: String?,
+        val available: Set<String>,
         /** 封面解析所需的 manifest / meta / guide 信息（与 OPF 同一次解析）。 */
         val coverSource: EpubCoverResolver.Source,
     )
@@ -751,7 +747,7 @@ internal object EpubIndexer {
     fun classify(reader: RemoteZipReader): Classification? {
         val opf = readOpf(reader) ?: return null
         if (opf.spineItems.isEmpty()) return null
-        val available = reader.entries().mapTo(HashSet()) { it.name }
+        val available = opf.available
 
         var imagePages = 0
         // 分母只算"实际检查过的页"：预算耗尽后未检查的页不能拉低图片比例。
@@ -854,8 +850,7 @@ internal object EpubIndexer {
      */
     fun coverEntry(reader: RemoteZipReader): String? = runCatching {
         val opf = readOpf(reader) ?: return@runCatching null
-        val available = reader.entries().mapTo(HashSet()) { it.name }
-        resolveCoverEntry(reader, opf, available)
+        resolveCoverEntry(reader, opf, opf.available)
     }.getOrNull()
 
     /** 按 [EpubCoverResolver] 的优先级解析封面；guide 页面图片在这里读，纯逻辑不碰 I/O。 */
@@ -906,8 +901,7 @@ internal object EpubIndexer {
      */
     suspend fun loadChapters(reader: RemoteZipReader): List<EbookChapter> {
         val opf = runCatching { readOpf(reader) }.getOrNull() ?: return emptyList()
-        val available = runCatching { reader.entries().mapTo(HashSet()) { it.name } }.getOrNull()
-            ?: return emptyList()
+        val available = opf.available
         val tocTitles = runCatching { loadTocTitles(reader, opf, available) }.getOrDefault(emptyMap())
         val inlineBudget = InlineBudget(MAX_INLINE_TOTAL_BYTES)
         val imageCache = ConcurrentHashMap<String, String>()
@@ -1038,7 +1032,7 @@ internal object EpubIndexer {
     private fun readOpf(reader: RemoteZipReader): Opf? {
         val container = reader.readEntry(CONTAINER_PATH, MAX_CONTAINER_BYTES) ?: return null
         val rootPath = findRootPath(container) ?: return null
-        val entriesByName = reader.entries().associateBy { it.name }
+        val entriesByName = reader.entryIndex()
         val available = entriesByName.keys
         val opfEntry = resolveEntry("", rootPath, available) ?: return null
         val opfBytes = reader.readEntry(opfEntry, MAX_OPF_BYTES) ?: return null
@@ -1076,6 +1070,7 @@ internal object EpubIndexer {
             spineItems = spineItems,
             tocEntry = tocEntry,
             navEntry = navEntry,
+            available = available,
             coverSource = coverSource,
         )
     }
@@ -1157,10 +1152,18 @@ internal object EpubIndexer {
         }.getOrNull() ?: return@replace ""
         val prepared = prepareInlineImage(entry, bytes) ?: return@replace ""
         if (!inlineBudget.tryReserve(prepared.data.size.toLong())) return@replace ""
-        val base64 = runCatching { Base64.getEncoder().encodeToString(prepared.data) }.getOrNull()
-            ?: return@replace ""
+        val base64 = runCatching { Base64.getEncoder().encodeToString(prepared.data) }.getOrNull() ?: run {
+            inlineBudget.refund(prepared.data.size.toLong())
+            return@replace ""
+        }
         val tag = "<img src=\"data:${prepared.mime};base64,$base64\" alt=\"\"/>"
-        if (prepared.data.size <= 256 * 1024) imageCache.putIfAbsent(entry, tag)
+        if (prepared.data.size <= 256 * 1024) {
+            val existing = imageCache.putIfAbsent(entry, tag)
+            if (existing != null) {
+                inlineBudget.refund(prepared.data.size.toLong())
+                return@replace existing
+            }
+        }
         tag
     }
 
@@ -1242,8 +1245,8 @@ internal object EpubIndexer {
     }
 
     private fun extractTitle(html: String): String? {
-        for (tag in TITLE_TAG_ORDER) {
-            val match = Regex("(?is)<$tag\\b[^>]*>(.*?)</$tag>").find(html) ?: continue
+        for (regex in TITLE_TAG_REGEXES) {
+            val match = regex.find(html) ?: continue
             val title = EpubTextAnalyzer.decodeEntities(EpubTextAnalyzer.stripTags(match.groupValues[1])).trim()
             if (title.isNotBlank()) return title.take(MAX_TITLE_CHARS)
         }
@@ -1263,6 +1266,10 @@ internal object EpubIndexer {
                 if (remaining.compareAndSet(current, current - bytes)) return true
             }
         }
+
+        fun refund(bytes: Long) {
+            if (bytes > 0L) remaining.addAndGet(bytes)
+        }
     }
 
     private fun mimeTypeOf(entryName: String): String = when (entryName.substringAfterLast('.', "").lowercase()) {
@@ -1281,7 +1288,9 @@ internal object EpubIndexer {
 
     /** 动图/矢量图不重编码：重编码会丢帧或破坏矢量语义。 */
     private val VECTOR_OR_ANIMATED_EXTENSIONS = setOf("gif", "svg", "svgz", "bmp", "ico", "avif")
-    private val TITLE_TAG_ORDER = listOf("h1", "h2", "title")
+    private val TITLE_TAG_REGEXES = listOf("h1", "h2", "title").map { tag ->
+        Regex("(?is)<$tag\\b[^>]*>(.*?)</$tag>")
+    }
     private val WHITESPACE = Regex("\\s+")
 
     private val FULL_PATH_REGEX =

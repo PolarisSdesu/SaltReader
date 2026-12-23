@@ -862,8 +862,14 @@ private fun StorageSettingsPage(onBack: () -> Unit) {
                         Spacer(Modifier.height(2.dp))
                         // Reflowable text books only carry an estimated pageCount, so they are
                         // counted as books instead of inflating the page total.
-                        val reflowableCount = books.count { it.reflowable }
-                        val indexedPageCount = books.filter { !it.reflowable }.sumOf { it.pageCount }
+                        val (reflowableCount, indexedPageCount) = remember(books) {
+                            var reflowable = 0
+                            var pages = 0
+                            for (book in books) {
+                                if (book.reflowable) reflowable++ else pages += book.pageCount
+                            }
+                            reflowable to pages
+                        }
                         val stats = mutableListOf<String>()
                         if (reflowableCount > 0) {
                             stats += pluralStringResource(
@@ -1656,58 +1662,6 @@ private fun <T> SettingsMenuRow(
                         onSelect(option)
                     },
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun <T> SettingsChoiceGroup(
-    title: String,
-    options: List<T>,
-    selected: T,
-    labelRes: (T) -> Int,
-    onSelect: (T) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(10.dp))
-        // Scrollable pills keep long translations (e.g. Japanese) readable instead of ellipsizing
-        // them inside equal-width segments.
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            options.forEach { option ->
-                val checked = option == selected
-                Surface(
-                    shape = CircleShape,
-                    color = if (checked) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                ) {
-                    Box(
-                        Modifier
-                            .selectable(
-                                selected = checked,
-                                role = Role.RadioButton,
-                                onClick = { onSelect(option) },
-                            )
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            stringResource(labelRes(option)),
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                        )
-                    }
-                }
             }
         }
     }

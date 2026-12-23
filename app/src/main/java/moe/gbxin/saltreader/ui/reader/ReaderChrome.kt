@@ -865,13 +865,14 @@ internal fun buildReaderToc(
     fallbackLabel: (Int) -> String,
 ): List<ReaderTocEntry> {
     val entries = ArrayList<ReaderTocEntry>(chapters.size)
+    var lastNormalized: String? = null
     fun append(index: Int) {
         val chapter = chapters[index]
         val title = chapter.title?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackLabel(index)
         val normalized = title.filterNot { it.isWhitespace() }
-        val lastNormalized = entries.lastOrNull()?.title?.filterNot { it.isWhitespace() }
-        if (entries.isNotEmpty() && lastNormalized == normalized) return
+        if (lastNormalized != null && lastNormalized == normalized) return
         entries += ReaderTocEntry(index, title)
+        lastNormalized = normalized
     }
     for (index in chapters.indices) {
         val chapter = chapters[index]

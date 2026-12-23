@@ -14,7 +14,7 @@ data-layer contracts.
   derived data (covers, text/chapter caches, EPUB page-map caches).
 - Supported formats: CBZ/ZIP, PDF, image folders, image EPUB, reflowable text EPUB, MOBI/AZW3.
 - `minSdk 26`, `compileSdk 37`, `targetSdk 36`, JDK 21 (CI) / JDK 25 (local), Gradle 9.9.1,
-  AGP 9.4, Kotlin 2.3.21.
+  AGP 9.5.3, Kotlin 2.3.21.
 - Material 3 is pinned to `1.5.0-beta02` on purpose (Expressive components). Don't bump it
   casually; it is above the BOM version.
 
@@ -121,8 +121,8 @@ new build is actually published.
    defaults so older `books.json` keeps loading. ProGuard keep rules assume the generated
    `Companion.serializer()` / `$$serializer` pattern — don't add reflection-based serialization.
 10. **No broad R8 keeps.** Icons are stripped by R8 in release; do not add
-    `-keep class androidx.compose.material.icons.**`. Vendored `org.rr.mobi4java` is kept as a whole
-    today; narrowing that keep is welcome but must be verified against real MOBI/AZW3 files.
+    `-keep class androidx.compose.material.icons.**`. Vendored `org.rr.mobi4java` uses direct
+    Java calls only (no reflection), so R8 shrinks unused classes without a blanket `-keep` rule.
 
 ## Reader UI conventions
 

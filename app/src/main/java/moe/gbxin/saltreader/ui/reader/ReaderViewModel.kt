@@ -7,6 +7,7 @@ import android.util.LruCache
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -531,8 +532,11 @@ class ReaderViewModel(
         prepareJob = null
         textJob?.cancel()
         textJob = null
-        runCatching { source?.close() }
+        val closingSource = source
         source = null
+        if (closingSource != null) {
+            CoroutineScope(Dispatchers.IO).launch { runCatching { closingSource.close() } }
+        }
         cache.evictAll()
     }
 

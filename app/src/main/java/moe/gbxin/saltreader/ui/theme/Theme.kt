@@ -224,43 +224,6 @@ private fun contrastRatio(background: Color, foreground: Color): Float {
     return (lighter + 0.05f) / (darker + 0.05f)
 }
 
-/** 从自定义背景色推导强调色：同色相、提高饱和度，按背景明暗选对比够的亮度。 */
-private fun accentFromBackground(background: Color): Color {
-    val argb = background.toArgb()
-    val r = ((argb shr 16) and 0xFF) / 255f
-    val g = ((argb shr 8) and 0xFF) / 255f
-    val b = (argb and 0xFF) / 255f
-    val max = maxOf(r, g, b)
-    val min = minOf(r, g, b)
-    val delta = max - min
-    var hue = when {
-        delta < 1e-4f -> 0f
-        max == r -> 60f * (((g - b) / delta) % 6f)
-        max == g -> 60f * (((b - r) / delta) + 2f)
-        else -> 60f * (((r - g) / delta) + 4f)
-    }
-    if (hue < 0f) hue += 360f
-    val saturation = if (max <= 0f) 0f else delta / max
-    val s = saturation.coerceIn(0.35f, 0.85f)
-    val l = if (background.luminance() > 0.5f) 0.38f else 0.72f
-    return hslToColor(hue, s, l)
-}
-
-private fun hslToColor(hue: Float, saturation: Float, lightness: Float): Color {
-    val c = (1f - kotlin.math.abs(2f * lightness - 1f)) * saturation
-    val x = c * (1f - kotlin.math.abs((hue / 60f) % 2f - 1f))
-    val m = lightness - c / 2f
-    val (r, g, b) = when {
-        hue < 60f -> Triple(c, x, 0f)
-        hue < 120f -> Triple(x, c, 0f)
-        hue < 180f -> Triple(0f, c, x)
-        hue < 240f -> Triple(0f, x, c)
-        hue < 300f -> Triple(x, 0f, c)
-        else -> Triple(c, 0f, x)
-    }
-    return Color(r + m, g + m, b + m)
-}
-
 fun pageBackgroundColor(
     background: moe.gbxin.saltreader.data.ReaderBackground,
     customColor: Long = 0xFFFDFCFF,

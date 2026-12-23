@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -36,7 +35,6 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import moe.gbxin.saltreader.ui.icons.AutoStories
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -57,6 +55,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
@@ -65,7 +64,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -77,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import moe.gbxin.saltreader.ui.library.rememberSettingField
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import moe.gbxin.saltreader.R
@@ -103,7 +102,9 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val app = LocalContext.current.applicationContext as SaltReaderApplication
     val repo = app.library
-    val settings by app.settings.state.collectAsStateWithLifecycle()
+    val showMeta by rememberSettingField(app.settings.state) { it.libraryMetaVisible }
+    val metaTextSizeSp by rememberSettingField(app.settings.state) { it.libraryMetaTextSizeSp }
+    val metaFields by rememberSettingField(app.settings.state) { it.libraryMetaFields }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val textFieldState = rememberTextFieldState()
@@ -118,10 +119,6 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
     LaunchedEffect(textFieldState) {
         snapshotFlow { textFieldState.text.toString() }.collect { vm.setQuery(it) }
     }
-    fun close() {
-        onBack()
-    }
-
     val topBarState = rememberTopAppBarState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(topBarState)
     Scaffold(
@@ -133,7 +130,7 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
             LargeFlexibleTopAppBar(
                 title = { Text(stringResource(R.string.search_title), maxLines = 1) },
                 navigationIcon = {
-                    IconButton(onClick = { close() }) {
+                    IconButton(onClick = onBack) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = stringResource(R.string.search_back),
@@ -152,7 +149,7 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
         Column(
             Modifier.fillMaxSize().padding(innerPadding),
         ) {
-            val rawQuery = textFieldState.text.toString()
+            val isQueryBlank by remember(textFieldState) { derivedStateOf { textFieldState.text.isBlank() } }
             SearchField(
                 state = textFieldState,
                 focusRequester = focusRequester,
@@ -163,14 +160,14 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
                 filter = state.filter,
                 onFilter = vm::setFilter,
                 resultCount = state.books.size,
-                showCount = state.ready && rawQuery.isNotBlank() && state.filteredQuery.isNotBlank(),
+                showCount = state.ready && !isQueryBlank && state.filteredQuery.isNotBlank(),
             )
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     !state.ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         SaltLoading(sizeDp = 36)
                     }
-                    rawQuery.isBlank() -> when {
+                    isQueryBlank -> when {
                         state.total == 0 -> SearchEmpty(message = stringResource(R.string.search_empty_body))
                         else -> SearchEmpty(message = pluralStringResource(R.plurals.search_hint_body, state.total, state.total))
                     }
@@ -185,9 +182,9 @@ fun SearchScreen(onOpenBook: (ComicBook) -> Unit, onBack: () -> Unit) {
                             SearchResultCard(
                                 book = book,
                                 coverFile = remember(book.id) { repo.coverFile(book) },
-                                showMeta = settings.libraryMetaVisible,
-                                metaTextSizeSp = settings.libraryMetaTextSizeSp,
-                                metaFields = settings.libraryMetaFields,
+                                showMeta = showMeta,
+                                metaTextSizeSp = metaTextSizeSp,
+                                metaFields = metaFields,
                                 onClick = { onOpenBook(book) },
                                 modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null),
                             )

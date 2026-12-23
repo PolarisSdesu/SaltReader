@@ -162,10 +162,12 @@ private class RemoteZipArchivePageSource(
     private val context: Context,
 ) : LazyPageSource(book.pageCount) {
     private val lock = Any()
+    private val ioLock = Any()
     private var reader: RemoteZipReader? = null
 
     // 直接缓存 Entry（而不是名字）：loadBlocking 用 readEntry(entry) 重载，避免每页 O(条目数) 查找。
     private var pages: List<RemoteZipReader.Entry>? = null
+    @Volatile
     private var closed = false
 
     /** 条漫分块渲染会先查尺寸再按区域解码，缓存最近一页的字节避免重复读取。 */
@@ -176,28 +178,42 @@ private class RemoteZipArchivePageSource(
         ensureParsed()?.size ?: pageCount
     }
 
-    private fun ensureParsed(): List<RemoteZipReader.Entry>? = synchronized(lock) {
-        if (closed) return null
-        pages?.let { return it }
-        val opened = openBookDocument(context, book) ?: return null
-        val list = runCatching { opened.imageEntries() }.getOrNull().orEmpty()
-        if (list.isEmpty()) {
-            opened.close()
-            return null
+    private fun ensureParsed(): List<RemoteZipReader.Entry>? {
+        synchronized(lock) {
+            if (closed) return null
+            pages?.let { return it }
         }
-        reader = opened
-        pages = list
-        list
+        return synchronized(ioLock) {
+            synchronized(lock) {
+                if (closed) return@synchronized null
+                pages?.let { return@synchronized it }
+            }
+            val opened = openBookDocument(context, book) ?: return@synchronized null
+            val list = runCatching { opened.imageEntries() }.getOrNull().orEmpty()
+            if (list.isEmpty()) {
+                opened.close()
+                return@synchronized null
+            }
+            synchronized(lock) {
+                if (closed) {
+                    runCatching { opened.close() }
+                    return@synchronized null
+                }
+                reader = opened
+                pages = list
+                list
+            }
+        }
     }
 
     private fun readPageBytes(index: Int, cacheForRegion: Boolean = false): PageBytes? {
         lastPageBytes?.let { (cachedIndex, cached) -> if (cachedIndex == index) return cached }
         val list = ensureParsed() ?: return null
-        val opened = reader ?: return null
+        val opened = synchronized(lock) { reader } ?: return null
         val entry = list.getOrNull(index) ?: return null
         val view = runCatching { opened.readEntryView(entry, PageIndexing.MAX_PAGE_BYTES) }.getOrNull() ?: return null
         val page = PageBytes(view.bytes, view.offset, view.length)
-        if (cacheForRegion) lastPageBytes = index to page
+        lastPageBytes = if (cacheForRegion) index to page else null
         return page
     }
 
@@ -277,6 +293,7 @@ private class EpubImagePageSource(
     private val context: Context,
 ) : LazyPageSource(book.pageCount) {
     private val lock = Any()
+    private val ioLock = Any()
     private var reader: RemoteZipReader? = null
 
     // spine 页序的 Entry 列表：名字列表只映射一次，loadBlocking 不再每页按名字查找。
@@ -284,6 +301,7 @@ private class EpubImagePageSource(
     // 保证页数（page/prepare 的映射）与 spine 一致，缺页只是该页加载返回 null，
     // 而不是把后续页整体前移、打乱页码。
     private var pages: List<RemoteZipReader.Entry?>? = null
+    @Volatile
     private var closed = false
     @Volatile
     private var lastPageBytes: Pair<Int, PageBytes>? = null
@@ -292,34 +310,48 @@ private class EpubImagePageSource(
         ensureParsed()?.size ?: pageCount
     }
 
-    private fun ensureParsed(): List<RemoteZipReader.Entry?>? = synchronized(lock) {
-        if (closed) return null
-        pages?.let { return it }
-        val opened = openBookDocument(context, book) ?: return null
-        val cacheFile = epubPageMapCacheFile(context, book.id, book.modifiedAt, book.sizeBytes)
-
-        fun mapNames(names: List<String?>): List<RemoteZipReader.Entry?> =
-            names.map { name -> if (name.isNullOrEmpty()) null else opened.entry(name) }
-
-        // 命中缓存：省掉逐页读取 spine XHTML 的分类扫描（书越大省得越多）。
-        var list = readEpubPageMap(cacheFile)?.let(::mapNames)
-        if (list.isNullOrEmpty() || list.all { it == null }) {
-            // 缓存不存在或已失效（条目全解析不出来）：重新解析并写回。
-            val mapping = runCatching { EpubIndexer.imagePageEntries(opened) }.getOrNull().orEmpty()
-            if (mapping.isEmpty()) {
-                opened.close()
-                return null
+    private fun ensureParsed(): List<RemoteZipReader.Entry?>? {
+        synchronized(lock) {
+            if (closed) return null
+            pages?.let { return it }
+        }
+        return synchronized(ioLock) {
+            synchronized(lock) {
+                if (closed) return@synchronized null
+                pages?.let { return@synchronized it }
             }
-            writeEpubPageMapCache(context, book.id, book.modifiedAt, book.sizeBytes, mapping)
-            list = mapNames(mapping)
+            val opened = openBookDocument(context, book) ?: return@synchronized null
+            val cacheFile = epubPageMapCacheFile(context, book.id, book.modifiedAt, book.sizeBytes)
+
+            fun mapNames(names: List<String?>): List<RemoteZipReader.Entry?> =
+                names.map { name -> if (name.isNullOrEmpty()) null else opened.entry(name) }
+
+            // 命中缓存：省掉逐页读取 spine XHTML 的分类扫描（书越大省得越多）。
+            var list = readEpubPageMap(cacheFile)?.let(::mapNames)
+            if (list.isNullOrEmpty() || list.all { it == null }) {
+                // 缓存不存在或已失效（条目全解析不出来）：重新解析并写回。
+                val mapping = runCatching { EpubIndexer.imagePageEntries(opened) }.getOrNull().orEmpty()
+                if (mapping.isEmpty()) {
+                    opened.close()
+                    return@synchronized null
+                }
+                writeEpubPageMapCache(context, book.id, book.modifiedAt, book.sizeBytes, mapping)
+                list = mapNames(mapping)
+            }
+            if (list.isEmpty() || list.all { it == null }) {
+                opened.close()
+                return@synchronized null
+            }
+            synchronized(lock) {
+                if (closed) {
+                    runCatching { opened.close() }
+                    return@synchronized null
+                }
+                reader = opened
+                pages = list
+                list
+            }
         }
-        if (list.isEmpty() || list.all { it == null }) {
-            opened.close()
-            return null
-        }
-        reader = opened
-        pages = list
-        list
     }
 
     private fun readEpubPageMap(file: File): List<String?>? = runCatching {
@@ -330,11 +362,11 @@ private class EpubImagePageSource(
     private fun readPageBytes(index: Int, cacheForRegion: Boolean = false): PageBytes? {
         lastPageBytes?.let { (cachedIndex, cached) -> if (cachedIndex == index) return cached }
         val mapping = ensureParsed() ?: return null
-        val opened = reader ?: return null
+        val opened = synchronized(lock) { reader } ?: return null
         val entry = mapping.getOrNull(index) ?: return null
         val view = runCatching { opened.readEntryView(entry, PageIndexing.MAX_PAGE_BYTES) }.getOrNull() ?: return null
         val page = PageBytes(view.bytes, view.offset, view.length)
-        if (cacheForRegion) lastPageBytes = index to page
+        lastPageBytes = if (cacheForRegion) index to page else null
         return page
     }
 
@@ -374,32 +406,45 @@ private class SafFolderPageSource(
     private val context: Context,
 ) : LazyPageSource(book.pageCount) {
     private val lock = Any()
+    private val ioLock = Any()
     private var pages: List<Uri>? = null
+    @Volatile
     private var closed = false
     @Volatile
     private var lastPageBytes: Pair<Int, PageBytes>? = null
 
-    private fun ensurePages(): List<Uri>? = synchronized(lock) {
-        if (closed) return null
-        pages?.let { return it }
-        val tree = runCatching { SafTree(context, book.treeUri.toUri()) }.getOrNull() ?: return null
-        // 优先直接用索引阶段保存的 documentUri 查子文件，省去逐层 SAF Binder IPC。
-        val directDocId = book.documentUri?.let { raw ->
-            runCatching { DocumentsContract.getDocumentId(raw.toUri()) }.getOrNull()
+    private fun ensurePages(): List<Uri>? {
+        synchronized(lock) {
+            if (closed) return null
+            pages?.let { return it }
         }
-        val children = directDocId?.let { tree.children(it, book.documentPath) }
-            ?: run {
-                val folder = tree.find(book.documentPath) ?: return null
-                if (!folder.isDirectory) return null
-                tree.children(folder.documentId, folder.documentPath)
+        return synchronized(ioLock) {
+            synchronized(lock) {
+                if (closed) return@synchronized null
+                pages?.let { return@synchronized it }
             }
-            ?: return null
-        val list = children
-            .filter { !it.isDirectory && PageIndexing.isComicImageName(it.name) }
-            .sortedWith(compareBy(PageNameComparator) { it.name })
-            .map { it.uri }
-        pages = list
-        list
+            val tree = runCatching { SafTree(context, book.treeUri.toUri()) }.getOrNull() ?: return@synchronized null
+            // 优先直接用索引阶段保存的 documentUri 查子文件，省去逐层 SAF Binder IPC。
+            val directDocId = book.documentUri?.let { raw ->
+                runCatching { DocumentsContract.getDocumentId(raw.toUri()) }.getOrNull()
+            }
+            val children = directDocId?.let { tree.children(it, book.documentPath) }
+                ?: run {
+                    val folder = tree.find(book.documentPath) ?: return@synchronized null
+                    if (!folder.isDirectory) return@synchronized null
+                    tree.children(folder.documentId, folder.documentPath)
+                }
+                ?: return@synchronized null
+            val list = children
+                .filter { !it.isDirectory && PageIndexing.isComicImageName(it.name) }
+                .sortedWith(compareBy(PageNameComparator) { it.name })
+                .map { it.uri }
+            synchronized(lock) {
+                if (closed) return@synchronized null
+                pages = list
+                list
+            }
+        }
     }
 
     override fun loadBlocking(index: Int, targetWidth: Int): Bitmap? {
@@ -415,7 +460,7 @@ private class SafFolderPageSource(
             context.contentResolver.openInputStream(uri)?.use { readBounded(it) }
         }.getOrNull() ?: return null
         val page = PageBytes(bytes, 0, bytes.size)
-        if (cacheForRegion) lastPageBytes = index to page
+        lastPageBytes = if (cacheForRegion) index to page else null
         return page
     }
 

@@ -1,5 +1,6 @@
 package moe.gbxin.saltreader.data
 
+import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -71,7 +72,7 @@ object SmartFolderGrouper {
 
     // 末尾纯数字/区间（如 " 01"、" - 02"、" 001-005"）
     private val TRAILING_NUMBER_SUFFIX = Regex(
-        """(?:\s+|[-_·—–]\s*)\d+(?:\s*[-~～]\s*\d+)?(?:\s*[上中下前後前后])?$""",
+        """(?:\s+|[-_·—–]\s*)\d+(?:\s*[-~～]\s*\d+)?(?:\s*[上中下前後])?$""",
     )
 
     // 末尾孤立卷/话关键字（用于清洗多本书共同前缀末尾残留的 " 卷" / " Vol"）
@@ -80,7 +81,17 @@ object SmartFolderGrouper {
     )
 
     // 末尾上/中/下/前/后分册标
-    private val TRAILING_PART_SUFFIX = Regex("""(?:\s+|[-_·—–]\s*)[上中下前後前后](?:卷|册|冊|篇)?$""")
+    private val TRAILING_PART_SUFFIX = Regex("""(?:\s+|[-_·—–]\s*)[上中下前後](?:卷|册|冊|篇)?$""")
+
+    private val SUFFIX_PATTERNS = arrayOf(
+        TRAILING_PLUS_CLAUSE,
+        TRAILING_BRACKET_TAG,
+        CJK_VOLUME_SUFFIX,
+        CJK_ORDINAL_VOLUME_SUFFIX,
+        LATIN_VOLUME_SUFFIX,
+        TRAILING_NUMBER_SUFFIX,
+        TRAILING_PART_SUFFIX,
+    )
 
     private val MULTI_SPACE = Regex("""[\s\u3000]+""")
     private val TRAILING_SEPARATORS = charArrayOf(' ', '\t', '\u3000', '-', '_', '·', '—', '–', ':', '：', '/', '|')
@@ -126,14 +137,15 @@ object SmartFolderGrouper {
 
         // 阶段 2：前缀包含合并（短系列名作为前缀，完整匹配到长系列名并紧跟清晰分隔边界）。
         val sortedKeys = buckets.keys.sortedBy { it.length }
+        val strongFlags = BooleanArray(sortedKeys.size) { isStrongPrefix(sortedKeys[it]) }
         val mergedInto = HashMap<String, String>()
         for (i in sortedKeys.indices) {
             val longKey = sortedKeys[i]
             if (longKey in mergedInto) continue
             for (j in 0 until i) {
+                if (!strongFlags[j]) continue
                 val shortKey = sortedKeys[j]
                 if (shortKey in mergedInto) continue
-                if (!isStrongPrefix(shortKey)) continue
                 if (isCleanPrefixMatch(shortKey, longKey)) {
                     mergedInto[longKey] = shortKey
                     break
@@ -148,28 +160,28 @@ object SmartFolderGrouper {
         }
 
         // 阶段 3：对仍为单本的条目做相邻最长公共前缀聚类（兜底覆盖非标准后缀命名）。
-        val singletons = buckets.entries.filter { it.value.size == 1 }.map { it.key to it.value.first() }
+        val singletons = buckets.entries.filter { it.value.size == 1 }.map { (key, list) ->
+            val book = list.first()
+            val cleaned = cleanTitle(book.title)
+            SingletonEntry(key, book, cleaned, normalizeKey(cleaned))
+        }
         if (singletons.size >= 2) {
-            val ordered = singletons.sortedBy { normalizeKey(cleanTitle(it.second.title)) }
+            val ordered = singletons.sortedBy { it.normalizedTitle }
             var cursor = 0
-            while (cursor < ordered.size) {
-                if (cursor + 1 >= ordered.size) break
-                val firstTitle = cleanTitle(ordered[cursor].second.title)
-                val secondTitle = cleanTitle(ordered[cursor + 1].second.title)
-                val lcp = cleanCommonPrefix(firstTitle, secondTitle)
+            while (cursor + 1 < ordered.size) {
+                val lcp = cleanCommonPrefix(ordered[cursor].cleanedTitle, ordered[cursor + 1].cleanedTitle)
                 val lcpKey = normalizeKey(lcp)
                 if (lcpKey.isNotEmpty() && isStrongPrefix(lcpKey)) {
                     var end = cursor + 2
                     while (end < ordered.size) {
-                        val candidate = cleanTitle(ordered[end].second.title)
-                        if (!isCleanPrefixMatch(lcpKey, normalizeKey(candidate))) break
+                        if (!isCleanPrefixMatch(lcpKey, ordered[end].normalizedTitle)) break
                         end++
                     }
                     val cluster = ArrayList<ComicBook>(end - cursor)
                     for (k in cursor until end) {
-                        val (oldKey, book) = ordered[k]
-                        buckets.remove(oldKey)
-                        cluster.add(book)
+                        val entry = ordered[k]
+                        buckets.remove(entry.key)
+                        cluster.add(entry.book)
                     }
                     buckets.getOrPut(lcpKey) { ArrayList() }.addAll(cluster)
                     displayNames.putIfAbsent(lcpKey, lcp)
@@ -224,17 +236,15 @@ object SmartFolderGrouper {
         }
     }
 
+    private data class SingletonEntry(
+        val key: String,
+        val book: ComicBook,
+        val cleanedTitle: String,
+        val normalizedTitle: String,
+    )
+
     private fun stripOneSuffix(text: String): String {
-        val candidates = listOf(
-            TRAILING_PLUS_CLAUSE,
-            TRAILING_BRACKET_TAG,
-            CJK_VOLUME_SUFFIX,
-            CJK_ORDINAL_VOLUME_SUFFIX,
-            LATIN_VOLUME_SUFFIX,
-            TRAILING_NUMBER_SUFFIX,
-            TRAILING_PART_SUFFIX,
-        )
-        for (regex in candidates) {
+        for (regex in SUFFIX_PATTERNS) {
             val stripped = regex.replace(text, "").trimEnd(*TRAILING_SEPARATORS)
             if (stripped != text && stripped.isNotEmpty()) {
                 return stripped
@@ -318,7 +328,7 @@ object SmartFolderGrouper {
         LEADING_EXTENSION.replace(raw.trim(), "").trim()
 
     private fun normalizeKey(text: String): String =
-        MULTI_SPACE.replace(text.trim(), " ").lowercase()
+        MULTI_SPACE.replace(text.trim(), " ").lowercase(Locale.ROOT)
 
     private fun comparatorFor(sort: LibrarySort): Comparator<ShelfItem> = when (sort) {
         LibrarySort.RECENT -> compareBy { item ->

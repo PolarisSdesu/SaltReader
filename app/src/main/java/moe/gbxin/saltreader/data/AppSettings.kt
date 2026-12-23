@@ -296,7 +296,8 @@ private fun AppSettings.normalized(): AppSettings = copy(
 )
 
 private fun parseMetaFields(raw: String?): Set<LibraryMetaField> {
-    if (raw.isNullOrBlank()) return DEFAULT_LIBRARY_META_FIELDS
+    if (raw == null) return DEFAULT_LIBRARY_META_FIELDS
+    if (raw.isBlank()) return emptySet()
     val parsed = raw.split(',').mapNotNull { name ->
         runCatching { LibraryMetaField.valueOf(name.trim()) }.getOrNull()
     }.toSet()

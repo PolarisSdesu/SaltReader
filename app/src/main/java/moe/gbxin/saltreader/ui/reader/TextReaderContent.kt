@@ -85,7 +85,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalContext
@@ -1274,13 +1273,15 @@ internal fun TextReaderContent(
                                     val font = token?.let { fontResources.value[it] }
                                     val file = font?.file
                                     if (file != null) {
+                                        val stream = runCatching { FileInputStream(file) }.getOrNull()
+                                            ?: return null
                                         return WebResourceResponse(
                                             font.mime,
                                             null,
                                             200,
                                             "OK",
                                             mapOf("Cache-Control" to "public, max-age=86400"),
-                                            FileInputStream(file),
+                                            stream,
                                         )
                                     }
                                     return null
@@ -1649,14 +1650,9 @@ internal fun TextReaderContent(
                     )
 
                     ReaderChromePanel.TOC -> {
-                        val currentChapter = chapterIndexForOffset(
-                            (pageInfo.ratio.toDouble() * totalChars.toDouble()).toLong()
-                                .coerceIn(0L, (totalChars - 1L).coerceAtLeast(0L)),
-                            chapterPrefix,
-                        )
                         ReaderTocPanel(
                             chapters = chapters,
-                            currentChapter = currentChapter,
+                            currentChapter = currentChapterIndex,
                             onSelect = { index ->
                                 activePanel = ReaderChromePanel.NONE
                                 jumpToChapter(index)
@@ -1886,15 +1882,22 @@ private fun buildBookHtml(
     return HTML_HEAD + body + HTML_TAIL
 }
 
-/** 会话级内联图片「降采样后字节」小型 LRU：窗口重建/追加时避免重复解码与重编码，离屏自动释放。 */
+/** 会话级内联图片「降采样后字节 + 尺寸」小型 LRU：窗口重建/追加时避免重复解码与重编码，离屏自动释放。 */
+private class CachedInlineImage(
+    val bytes: ByteArray,
+    val mime: String,
+    val width: Int,
+    val height: Int,
+)
+
 private class InlineImageOptimizedCache {
-    private val cache = object : android.util.LruCache<String, Pair<ByteArray, String>>(MAX_BYTES) {
-        override fun sizeOf(key: String, value: Pair<ByteArray, String>): Int = value.first.size
+    private val cache = object : android.util.LruCache<String, CachedInlineImage>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: CachedInlineImage): Int = value.bytes.size
     }
 
-    fun get(key: String): Pair<ByteArray, String>? = cache.get(key)
+    fun get(key: String): CachedInlineImage? = cache.get(key)
 
-    fun put(key: String, value: Pair<ByteArray, String>) {
+    fun put(key: String, value: CachedInlineImage) {
         cache.put(key, value)
     }
 
@@ -1905,6 +1908,15 @@ private class InlineImageOptimizedCache {
     private companion object {
         private const val MAX_BYTES = 12 * 1024 * 1024
     }
+}
+
+private fun inlineImageCacheKey(mime: String, payload: String): String {
+    val len = payload.length
+    val head = payload.take(32)
+    val tail = payload.takeLast(32)
+    val crc = java.util.zip.CRC32()
+    crc.update(payload.toByteArray(Charsets.UTF_8))
+    return "$mime:$len:${crc.value}:$head:$tail"
 }
 
 /** WebView 内部用来按需取回内联图片的本地域名；请求由 shouldInterceptRequest 截获。 */
@@ -1937,25 +1949,27 @@ private fun externalizeInlineImages(
     return INLINE_DATA_URI.replace(html) { match ->
         val mime = match.groupValues[2]
         val payload = match.groupValues[3]
-        val cacheKey = mime + ":" + payload.length + ":" + payload.hashCode()
+        val cacheKey = inlineImageCacheKey(mime, payload)
         val optimized = optimizedCache.get(cacheKey) ?: run {
-            val rawBytes = runCatching { java.util.Base64.getDecoder().decode(payload) }.getOrNull()
+            val rawBytes = runCatching { java.util.Base64.getMimeDecoder().decode(payload) }.getOrNull()
                 ?: return@replace match.value
-            downscaleInlineImage(rawBytes, mime, maxImageWidthPx).also {
-                optimizedCache.put(cacheKey, it)
-            }
+            val (finalBytes, finalMime) = downscaleInlineImage(rawBytes, mime, maxImageWidthPx)
+            val bounds = runCatching {
+                android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    .also { android.graphics.BitmapFactory.decodeByteArray(finalBytes, 0, finalBytes.size, it) }
+            }.getOrNull()
+            CachedInlineImage(
+                bytes = finalBytes,
+                mime = finalMime,
+                width = bounds?.outWidth ?: 0,
+                height = bounds?.outHeight ?: 0,
+            ).also { optimizedCache.put(cacheKey, it) }
         }
-        val bytes = optimized.first
-        val finalMime = optimized.second
         val token = "img" + tokenCounter.incrementAndGet()
-        store[token] = InlineImageResource(bytes, finalMime)
+        store[token] = InlineImageResource(optimized.bytes, optimized.mime)
         tokenSink?.invoke(token)
-        val bounds = runCatching {
-            android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                .also { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
-        }.getOrNull()
-        val dims = if (bounds != null && bounds.outWidth > 0 && bounds.outHeight > 0) {
-            " width=\"" + bounds.outWidth + "\" height=\"" + bounds.outHeight + "\""
+        val dims = if (optimized.width > 0 && optimized.height > 0) {
+            " width=\"" + optimized.width + "\" height=\"" + optimized.height + "\""
         } else {
             ""
         }
@@ -2156,7 +2170,6 @@ body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; line-height: var(
   padding: 0.35em 0.5em; vertical-align: top; text-indent: 0; text-align: left;
   overflow-wrap: anywhere; word-break: break-word; }
 #book td:first-child, #book th:first-child { border-left: 0; }
-#book td:first-child, #book th:first-child { border-left: 0; }
 #book th { font-weight: 700; }
 /* 单元格内的段落不能沿用正文的左右 30px 边距/齐两端：窄列里会造成负的可用宽度。 */
 #book td p, #book th p { margin: 0; text-indent: 0; text-align: left; line-height: 1.5 !important; }
@@ -2230,7 +2243,9 @@ private val HTML_TAIL = """
       book.style.marginBottom = PAGE_PAD_BOTTOM + 'px';
       requestAnimationFrame(function () {
         refreshSnapPoints();
+        beginNoSnap();
         scroll.scrollLeft = alignPage * pageWidth;
+        endNoSnap();
       });
     }
   }
@@ -2488,8 +2503,8 @@ private val HTML_TAIL = """
     for (var i = 0; i < images.length; i++) {
       if (images[i].complete) continue;
       pending++;
-      images[i].addEventListener('load', oneDone);
-      images[i].addEventListener('error', oneDone);
+      images[i].addEventListener('load', oneDone, { once: true });
+      images[i].addEventListener('error', oneDone, { once: true });
     }
     if (pending === 0) finish();
     setTimeout(finish, 1500);

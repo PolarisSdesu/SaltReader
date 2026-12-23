@@ -529,11 +529,15 @@ private fun ReaderFontPickerPage(role: ReaderFontRole, onBack: () -> Unit) {
         value = withContext(Dispatchers.IO) { ReaderFonts.directoryFonts(context, directoryUri) }
     }
     val current = role.currentFont(settings)
-    val filter = { ref: ReaderFontRef ->
-        query.isBlank() || ref.label.contains(query.trim(), ignoreCase = true)
+    val trimmedQuery = query.trim()
+    val visibleSystemFonts = remember(systemFonts, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) systemFonts
+        else systemFonts.filter { it.label.contains(trimmedQuery, ignoreCase = true) }
     }
-    val visibleSystemFonts = systemFonts.filter(filter)
-    val visibleDirectoryFonts = directoryFonts.filter(filter)
+    val visibleDirectoryFonts = remember(directoryFonts, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) directoryFonts
+        else directoryFonts.filter { it.label.contains(trimmedQuery, ignoreCase = true) }
+    }
     val pick: (ReaderFontRef?) -> Unit = { ref ->
         app.settings.update { it.withRoleFont(role, ref) }
         onBack()

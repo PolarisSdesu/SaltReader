@@ -22,7 +22,7 @@
 # the in-repo RemoteZipReader/EpubIndexer (plain ZIP + Regex, no reflection).
 
 # --- Material icons --------------------------------------------------------
-# androidx.compose.material:material-icons-extended is kept on purpose. The UI
-# references icons through individually generated classes, so R8 removes every
-# unused icon. Do NOT add `-keep class androidx.compose.material.icons.**` unless
-# icons unexpectedly disappear: it would retain the whole icon set again.
+# Only the ~35 icons actually used are vendored in ui/icons/SaltIcons.kt;
+# material-icons-extended has been removed from dependencies (only
+# material-icons-core remains on the classpath). Do NOT add
+# `-keep class androidx.compose.material.icons.**`.

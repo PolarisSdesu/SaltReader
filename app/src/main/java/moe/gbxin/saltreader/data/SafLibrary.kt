@@ -44,7 +44,7 @@ internal class SafTree(private val context: Context, val treeUri: Uri) {
         val cursor = resolver.query(uri, PROJECTION, null, null, null) ?: return@runCatching null
         cursor.use {
             if (!it.moveToFirst()) return@use null
-            parse(it, Columns(it), documentPath, uri)?.copy(documentPath = documentPath)
+            parse(it, Columns(it), "", uri, fixedPath = documentPath)
         }
     }.getOrNull()
 
@@ -89,7 +89,13 @@ internal class SafTree(private val context: Context, val treeUri: Uri) {
         val modified = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
     }
 
-    private fun parse(cursor: Cursor, columns: Columns, parentPath: String, fixedUri: Uri?): Entry? {
+    private fun parse(
+        cursor: Cursor,
+        columns: Columns,
+        parentPath: String,
+        fixedUri: Uri?,
+        fixedPath: String? = null,
+    ): Entry? {
         val documentIdIndex = columns.documentId
         if (documentIdIndex < 0 || cursor.isNull(documentIdIndex)) return null
         val documentId = cursor.getString(documentIdIndex) ?: return null
@@ -108,7 +114,7 @@ internal class SafTree(private val context: Context, val treeUri: Uri) {
         val modifiedIndex = columns.modified
         val modified = if (modifiedIndex >= 0 && !cursor.isNull(modifiedIndex)) cursor.getLong(modifiedIndex) else 0L
 
-        val documentPath = if (parentPath.isEmpty()) name else "$parentPath/$name"
+        val documentPath = fixedPath ?: if (parentPath.isEmpty()) name else "$parentPath/$name"
         val uri = fixedUri ?: documentUri(documentId)
         return Entry(
             documentId = documentId,

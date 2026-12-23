@@ -4,7 +4,6 @@ package moe.gbxin.saltreader.ui.reader
 
 import android.graphics.Paint
 import android.util.LruCache
-import androidx.compose.foundation.Canvas
 
 internal class JustifiedLayout(
     val source: String,
@@ -23,31 +22,36 @@ internal val justifiedLayouts = object : LruCache<Long, JustifiedLayout>(512) {
 }
 
 internal fun paintSignature(paint: Paint): Int {
-    var h = System.identityHashCode(paint)
-    h = 31 * h + paint.textSize.toBits()
+    var h = paint.textSize.toBits()
     h = 31 * h + (paint.typeface?.hashCode() ?: 0)
     h = 31 * h + paint.letterSpacing.toBits()
     h = 31 * h + paint.textScaleX.toBits()
     h = 31 * h + paint.textSkewX.toBits()
+    h = 31 * h + paint.flags
+    h = 31 * h + if (paint.isFakeBoldText) 1 else 0
     return h
 }
 
 internal fun justifiedLayout(text: String, paint: Paint): JustifiedLayout {
     val key = (text.hashCode().toLong() shl 32) xor paintSignature(paint).toLong()
-    justifiedLayouts.get(key)?.let { if (it.source === text) return it }
+    justifiedLayouts.get(key)?.let { if (it.source === text || it.source == text) return it }
 
     val clusters = ArrayList<String>(text.length)
-    val widths = ArrayList<Float>(text.length)
+    var widthsArray = FloatArray(text.length)
+    var widthCount = 0
+    var measured = 0f
     var index = 0
     while (index < text.length) {
         val codePoint = text.codePointAt(index)
         val count = Character.charCount(codePoint)
         val cluster = text.substring(index, index + count)
+        val width = paint.measureText(text, index, index + count)
         clusters.add(cluster)
-        widths.add(paint.measureText(cluster))
+        if (widthCount == widthsArray.size) widthsArray = widthsArray.copyOf(widthCount * 2)
+        widthsArray[widthCount++] = width
+        measured += width
         index += count
     }
-    val measured = widths.sum()
     val boundaries = BooleanArray(clusters.size)
     var gaps = 0
     for (position in 0 until clusters.size - 1) {
@@ -65,7 +69,7 @@ internal fun justifiedLayout(text: String, paint: Paint): JustifiedLayout {
     val layout = JustifiedLayout(
         source = text,
         clusters = clusters.toTypedArray(),
-        widths = FloatArray(widths.size) { widths[it] },
+        widths = if (widthCount == widthsArray.size) widthsArray else widthsArray.copyOf(widthCount),
         boundaries = boundaries,
         measured = measured,
         gaps = gaps,
