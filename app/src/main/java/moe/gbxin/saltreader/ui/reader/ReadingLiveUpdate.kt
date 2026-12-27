@@ -71,7 +71,6 @@ object ReadingLiveUpdate {
                         .setStyledByProgress(true)
                         .setProgress(percent),
                 )
-                .setShortCriticalText("$percent%")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
