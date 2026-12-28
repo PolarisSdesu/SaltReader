@@ -23,10 +23,12 @@ import moe.gbxin.saltreader.R
 /**
  * Android 16 Live Update for the current reading position.
  *
- * The notification is an ongoing ProgressStyle notification that requests promotion
- * (`setRequestPromotedOngoing`) and carries a short critical text (the percentage). It is posted
- * when the reader goes to the background and cancelled on return; tapping it (or its "continue"
- * action) opens [ReaderActivity], which restores the book from its persisted progress.
+ * The notification is an ongoing status notification that requests promotion
+ * (`setRequestPromotedOngoing`) and carries the percentage as short critical text so compact
+ * surfaces (status-bar chips / dynamic bars) show only the percentage instead of appending it to
+ * the book title. It is posted when the reader goes to the background and cancelled on return;
+ * tapping it (or its "continue" action) opens [ReaderActivity], which restores the book from its
+ * persisted progress.
  */
 object ReadingLiveUpdate {
     private const val CHANNEL_ID = "reading_progress_live"
@@ -65,12 +67,7 @@ object ReadingLiveUpdate {
                 .setContentTitle(snapshot.title)
                 .setContentText(contentText)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setProgress(100, percent, false)
-                .setStyle(
-                    Notification.ProgressStyle()
-                        .setStyledByProgress(true)
-                        .setProgress(percent),
-                )
+                .setShortCriticalText("$percent%")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
